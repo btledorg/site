@@ -15402,53 +15402,6 @@ if (typeof hudPaint === "function") {
     };
 }
 
-/* ---------- Replay focus mode: canvas + tools + reactions + posting vote only ---------- */
-function __duelSetReplayFocus(active) {
-    const cls = "duel-replay-focus";
-    document.body.classList.toggle(cls, !!active);
-    let style = document.getElementById("duel-replay-focus-style");
-    if (!style) {
-        style = document.createElement("style");
-        style.id = "duel-replay-focus-style";
-        style.textContent = `
-          body.duel-replay-focus .nav-item,
-          body.duel-replay-focus .bottom-nav,
-          body.duel-replay-focus #bottom-nav,
-          body.duel-replay-focus .mobile-nav,
-          body.duel-replay-focus .app-header,
-          body.duel-replay-focus #app-header,
-          body.duel-replay-focus .studio-header,
-          body.duel-replay-focus .topbar,
-          body.duel-replay-focus .top-bar,
-          body.duel-replay-focus .sheet-tabs,
-          body.duel-replay-focus .sheet-tabbar,
-          body.duel-replay-focus .pane-tabs,
-          body.duel-replay-focus .studio-tabs,
-          body.duel-replay-focus .canvas-controls,
-          body.duel-replay-focus .zoom-controls,
-          body.duel-replay-focus .undo-redo-controls { display:none !important; }
-          body.duel-replay-focus #duel-review-overlay { z-index:1400 !important; }
-          body.duel-replay-focus #duel-reaction-tray,
-          body.duel-replay-focus #duel-reaction-float,
-          body.duel-replay-focus .tool-dock { display:flex !important; visibility:visible !important; }
-          body.duel-replay-focus #canvas-stage { max-height:calc(100dvh - 150px); }
-        `;
-        document.head.appendChild(style);
-    }
-    // Hide the actual bottom-navigation wrapper (not only its individual icons).
-    document.querySelectorAll(".nav-item").forEach(n => {
-        const parent = n.parentElement;
-        if (!parent || parent.closest(".tool-dock")) return;
-        const siblings = parent.querySelectorAll(".nav-item");
-        if (siblings.length >= 3) parent.style.setProperty("display", active ? "none" : "", "important");
-    });
-    // Preserve the drawing tools; hide the surrounding non-canvas workspace panes.
-    document.querySelectorAll(".sheet-tabs,.sheet-tabbar,.pane-tabs,.studio-tabs,.app-header,#app-header,.studio-header,.topbar,.top-bar,.canvas-controls,.zoom-controls,.undo-redo-controls").forEach(el => {
-        if (el.closest("#duel-review-overlay,#duel-reaction-tray,.tool-dock")) return;
-        el.style.setProperty("display", active ? "none" : "", "important");
-    });
-}
-
 /* ---------- Stroke Replay, Moment Review & Complete Canvas Wipe After Duel ---------- */
 var __duelReviewVotes = { host: false, guest: false };
 var __duelReviewPosting = false;
@@ -15458,29 +15411,54 @@ async function __duelPlayArtworkReplay(onProgress) {
     const layer = Array.isArray(layers) && layers.find(l => l && l.id === collabSharedLayerId && l.type === "draw");
     if (!layer || !Array.isArray(layer.strokes) || !layer.strokes.length) return;
     __duelReplayBusy = true;
-    __duelSetReplayFocus(true);
     const saved = layer.strokes.slice();
+    const n = saved.length;
+    // Scale the replay to the artwork: short for tiny drawings, capped so it never drags on.
+    const total = Math.max(2800, Math.min(7000, n * 60));
+    let finishedNaturally = false;
+    V7.skip = false;
+    __v7SetReplaying(true);
     try {
         layer.strokes = [];
         redrawStudio();
-        for (let i = 0; i < saved.length; i++) {
-            if (compPhase !== "ending") break;
-            layer.strokes.push(saved[i]);
-            redrawStudio();
-            if (typeof onProgress === "function") onProgress(i + 1, saved.length);
-            await new Promise(resolve => setTimeout(resolve, Math.max(22, Math.min(85, 1800 / saved.length))));
+        await new Promise(r => requestAnimationFrame(r));
+        await sleep(350); // a beat on the empty canvas so the build-up reads clearly
+        const t0 = performance.now();
+        let shown = 0;
+        while (shown < n) {
+            // bail out instantly if the duel ended, the user tapped to skip, the tab is hidden,
+            // or both artists already pressed Continue & Post (so the post never sees a half-drawn canvas)
+            if (compPhase !== "ending" || V7.skip || __duelReviewPosting || document.hidden) break;
+            await new Promise(r => requestAnimationFrame(r));
+            const target = Math.min(n, Math.ceil(((performance.now() - t0) / total) * n));
+            if (target > shown) {
+                layer.strokes = saved.slice(0, target);
+                shown = target;
+                redrawStudio();
+                if (typeof onProgress === "function") onProgress(shown, n);
+            }
         }
+        finishedNaturally = shown >= n;
     } finally {
         layer.strokes = saved;
         redrawStudio();
-        if (typeof onProgress === "function") onProgress(saved.length, saved.length);
+        if (typeof onProgress === "function") onProgress(n, n);
+        if (finishedNaturally && compPhase === "ending" && !__duelReviewPosting) await sleep(900); // hold the finished piece
         __duelReplayBusy = false;
-        __duelSetReplayFocus(false);
+        __v7SetReplaying(false);
     }
 }
 
 function __duelCloseReviewOverlay() {
+    const chat = document.getElementById("collab-chat-overlay");
+    if (chat && chat.parentElement && chat.parentElement.id === "dr-chat-slot") {
+        try { if (typeof collabChatClose === "function") collabChatClose(); } catch (_) {}
+        document.body.appendChild(chat); // give the chat panel back to the page before the overlay is removed
+    }
     document.getElementById("duel-review-overlay")?.remove();
+    document.body.classList.remove("duel-replaying", "duel-review-mode");
+    if (typeof V7 !== "undefined" && V7) { V7.panel = ""; V7.setPanel = null; V7.skip = true; }
+    if (typeof __v7FocusCanvas === "function") __v7FocusCanvas(false);
 }
 
 var __duelPeerLeftNotified = false;
@@ -15534,58 +15512,98 @@ function __duelUpdateReviewUI() {
 }
 
 function __duelShowReviewOverlay() {
-    __duelCloseReviewOverlay();
+    __v7RemoveOverlayOnly();
+    __v7Style();
     const layer = Array.isArray(layers) && layers.find(l => l && l.id === collabSharedLayerId && l.type === "draw");
     const totalStrokes = layer && Array.isArray(layer.strokes) ? layer.strokes.length : 0;
     const nm = typeof compNames === "function" ? compNames() : { L: "Host", R: "Guest" };
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const safeCat = esc(compCat || "Duel");
+    const safeArtists = esc(nm.L + " × " + nm.R);
+    const trayHtml = Object.keys(__duelReactionNames).map(e =>
+        '<button type="button" data-e="' + e + '" title="' + esc(__duelReactionNames[e]) + '" aria-label="' + esc(__duelReactionNames[e]) + '">' + e + "</button>").join("");
 
     const overlay = document.createElement("div");
     overlay.id = "duel-review-overlay";
-    overlay.style.cssText = "position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);transform:translateX(-50%);z-index:1300;width:min(400px,calc(100vw - 24px));pointer-events:auto";
-
-    const card = document.createElement("div");
-    card.style.cssText = "padding:16px 18px;border-radius:16px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid var(--line,#e2e8f0);box-shadow:0 16px 42px rgba(15,23,42,.24);display:flex;flex-direction:column;gap:10px";
-
-    const safeCat = String(compCat || "Duel").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-    const safeArtists = String(nm.L + " × " + nm.R).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-
-    card.innerHTML =
-        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
-            `<div>` +
-                `<div style="font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--accent,#1d4ed8)">Time's Up · Duel Moment</div>` +
-                `<div style="font-size:16px;font-weight:800;line-height:1.25;margin-top:2px">${safeCat}</div>` +
-                `<div style="font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-top:1px">${safeArtists}</div>` +
-            `</div>` +
-            `<span class="dr-count" style="font-size:11px;font-weight:700;padding:4px 9px;border-radius:10px;background:var(--surface-2,#f1f5f9);color:var(--muted,#64748b);white-space:nowrap">${totalStrokes} strokes</span>` +
-        `</div>` +
-        `<div class="dr-progress" style="height:6px;border-radius:99px;background:var(--surface-2,#e2e8f0);overflow:hidden"><i style="display:block;width:100%;height:100%;background:var(--accent,#1d4ed8);transition:width .12s"></i></div>` +
-        `<p class="dr-status" style="margin:0;font-size:12px;font-weight:600;color:var(--muted,#64748b);line-height:1.4"></p>` +
-        `<div class="cp-row" style="margin-top:2px">` +
-            `<button type="button" class="cp-btn dr-replay-btn">↺ Replay strokes</button>` +
-            `<button type="button" class="cp-btn primary dr-next-btn">Continue &amp; Post</button>` +
-        `</div>`;
-
-    overlay.appendChild(card);
+    overlay.innerHTML =
+        '<div id="dr-chat-slot"></div>' +
+        '<div class="dr-card">' +
+            '<div class="dr-top">' +
+                '<div class="dr-meta">' +
+                    '<div class="dr-kicker">Time\u2019s up \u00b7 Duel moment</div>' +
+                    '<div class="dr-title">' + safeCat + "</div>" +
+                    '<div class="dr-artists">' + safeArtists + "</div>" +
+                "</div>" +
+                '<span class="dr-count">' + totalStrokes + " strokes</span>" +
+            "</div>" +
+            '<p class="dr-status"></p>' +
+            '<div class="dr-tray" hidden>' + trayHtml + "</div>" +
+            '<div class="dr-tools">' +
+                '<button type="button" class="cp-btn dr-replay-btn">\u21ba Replay</button>' +
+                '<button type="button" class="cp-btn dr-chat-btn">\ud83d\udcac Chat<span class="collab-chat-dot" hidden></span></button>' +
+                '<button type="button" class="cp-btn dr-react-btn">\ud83d\ude0a React</button>' +
+            "</div>" +
+            '<button type="button" class="cp-btn primary dr-next-btn">Continue &amp; Post</button>' +
+        "</div>";
     document.body.appendChild(overlay);
 
-    const bar = card.querySelector(".dr-progress i");
+    // Chat lives INSIDE the review overlay now, so nothing can sit on top of it.
+    try { if (typeof collabChatEnsureUI === "function") collabChatEnsureUI(); } catch (_) {}
+    const chat = document.getElementById("collab-chat-overlay");
+    if (chat) {
+        try { collabChatClose(); } catch (_) {}
+        overlay.querySelector("#dr-chat-slot").appendChild(chat);
+    }
+    __v7BindKeyboardLift();
+
+    const card = overlay.querySelector(".dr-card");
     const countEl = card.querySelector(".dr-count");
+    const kicker = card.querySelector(".dr-kicker");
+    const tray = card.querySelector(".dr-tray");
     const replayBtn = card.querySelector(".dr-replay-btn");
+    const chatBtn = card.querySelector(".dr-chat-btn");
+    const reactBtn = card.querySelector(".dr-react-btn");
     const nextBtn = card.querySelector(".dr-next-btn");
+
+    const setPanel = name => {
+        V7.panel = name;
+        const chatOpen = !!chat && (typeof collabChatIsOpen === "function") && collabChatIsOpen();
+        if (name === "chat") { if (!chatOpen) collabChatOpen(); }
+        else if (chatOpen) collabChatClose();
+        tray.hidden = name !== "react";
+        chatBtn.classList.toggle("on", name === "chat");
+        reactBtn.classList.toggle("on", name === "react");
+    };
+    V7.setPanel = setPanel;
+
+    // "Time's up" tag fades out 5s after the duel ended
+    const remain = Math.max(0, V7.endedAt + V7_TIMES_UP_MS - Date.now());
+    const fadeTimesUp = () => {
+        if (!kicker.isConnected) return;
+        kicker.classList.add("fade");
+        setTimeout(() => { kicker.textContent = "Duel moment"; kicker.classList.remove("fade"); }, 380);
+    };
+    if (!V7.endedAt || remain === 0) kicker.textContent = "Duel moment";
+    else setTimeout(fadeTimesUp, remain);
 
     const runReplay = () => {
         if (__duelReplayBusy || totalStrokes === 0) return;
-        if (bar) bar.style.width = "0%";
-        if (countEl) countEl.textContent = "0 / " + totalStrokes;
+        setPanel("");
+        countEl.textContent = "0 / " + totalStrokes;
         __duelUpdateReviewUI();
         __duelPlayArtworkReplay((cur, tot) => {
-            if (bar) bar.style.width = (cur / Math.max(1, tot) * 100) + "%";
-            if (countEl) countEl.textContent = cur === tot ? (tot + " strokes") : (cur + " / " + tot);
+            countEl.textContent = cur === tot ? (tot + " strokes") : (cur + " / " + tot);
         }).finally(() => __duelUpdateReviewUI());
     };
 
-    if (totalStrokes === 0 && replayBtn) replayBtn.hidden = true;
+    if (totalStrokes === 0) replayBtn.hidden = true;
     replayBtn.addEventListener("click", runReplay);
+    chatBtn.addEventListener("click", () => setPanel(V7.panel === "chat" ? "" : "chat"));
+    reactBtn.addEventListener("click", () => setPanel(V7.panel === "react" ? "" : "react"));
+    tray.addEventListener("click", e => {
+        const b = e.target.closest && e.target.closest("button[data-e]");
+        if (b) __duelSendReaction(b.dataset.e);
+    });
 
     nextBtn.addEventListener("click", () => {
         if (compPhase !== "ending") return;
@@ -15599,7 +15617,8 @@ function __duelShowReviewOverlay() {
     });
 
     __duelUpdateReviewUI();
-    // Auto-play the replay once when the moment opens so both artists see the build-up
+    if (typeof hudPaint === "function") hudPaint();
+    // Canvas-only replay plays once automatically; the card comes back when it finishes.
     if (totalStrokes > 0) runReplay();
 }
 
@@ -16042,6 +16061,616 @@ var __duelSaveSnapshot = function () {};
     window.addEventListener("pagehide", saveSnapshot);
     document.addEventListener("visibilitychange", () => { if (document.hidden) saveSnapshot(); });
 })();
+
+/* ARTCHER_PATCH_V7_START
+   Targeted revision:
+   1. Duel review: canvas-only replay, then Chat + React live inside #duel-review-overlay
+   2. "Time's up" fades after 5s; #comp-hud hidden while the review overlay is visible
+   3. Studio fully reverted to normal after posting
+   4. Optional sharing of the tracing image in team rooms
+   5. Paper tint hidden/disabled in team rooms and duels
+   6. Shape edits / deletes now sync to the teammate (was creation-only)
+   ====================================================================== */
+var V7 = { endedAt: 0, skip: false, panel: "", setPanel: null, hidden: [], kbBound: false };
+const V7_TIMES_UP_MS = 5000;
+const V7_REF_SHARE_KEY = "art_ref_share_v1";
+let __v7RefShare = true;
+try { __v7RefShare = localStorage.getItem(V7_REF_SHARE_KEY) !== "0"; } catch (_) {}
+
+function __v7InRoom() { return !!collabChannel || compPhase !== "idle"; }
+
+/* ---------- styles ---------- */
+function __v7Style() {
+    if (document.getElementById("v7-style")) return;
+    const s = document.createElement("style");
+    s.id = "v7-style";
+    s.textContent =
+        "body.duel-review-mode #comp-hud{display:none!important}" +
+        "body.duel-review-mode #duel-reaction-tray{display:none!important}" +
+        "body.duel-replaying #duel-review-overlay{display:none!important}" +
+        "#duel-reaction-float{z-index:1400!important}" +
+        "#duel-review-overlay{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 12px + var(--dr-kb,0px));transform:translateX(-50%);z-index:499;width:min(420px,calc(100vw - 20px));display:flex;flex-direction:column;gap:8px;pointer-events:none}" +
+        "#duel-review-overlay>*{pointer-events:auto}" +
+        "#duel-review-overlay #dr-chat-slot{display:flex;flex-direction:column}" +
+        "#duel-review-overlay #collab-chat-overlay{position:static;right:auto;bottom:auto;width:auto;max-width:none;z-index:auto;animation:drUp .18s ease-out;box-shadow:0 12px 32px rgba(15,23,42,.22)}" +
+        "#duel-review-overlay #collab-chat-list{height:min(210px,30vh)}" +
+        ".dr-card{padding:14px 16px;border-radius:18px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid var(--line,#e2e8f0);box-shadow:0 16px 42px rgba(15,23,42,.24);display:flex;flex-direction:column;gap:10px;animation:drUp .24s ease-out}" +
+        "@keyframes drUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}" +
+        ".dr-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}" +
+        ".dr-kicker{font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--accent,#1d4ed8);transition:opacity .38s}" +
+        ".dr-kicker.fade{opacity:0}" +
+        ".dr-title{font-size:16px;font-weight:800;line-height:1.25;margin-top:2px}" +
+        ".dr-artists{font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-top:1px}" +
+        ".dr-count{font-size:11px;font-weight:700;padding:4px 9px;border-radius:10px;background:var(--surface-2,#f1f5f9);color:var(--muted,#64748b);white-space:nowrap}" +
+        ".dr-status{margin:0;font-size:12px;font-weight:600;color:var(--muted,#64748b);line-height:1.4}" +
+        ".dr-tools{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}" +
+        ".dr-tools .cp-btn{position:relative;display:flex;align-items:center;justify-content:center;gap:6px;min-height:40px}" +
+        ".dr-tools .cp-btn[hidden]{display:none}" +
+        ".dr-tools .cp-btn.on{background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8);border-color:var(--accent,#1d4ed8)}" +
+        ".dr-tools .collab-chat-dot{top:-5px;right:-4px}" +
+        ".dr-tray{display:flex;gap:4px;padding:6px;border-radius:14px;background:var(--surface-2,#f1f5f9)}" +
+        ".dr-tray[hidden]{display:none}" +
+        ".dr-tray button{flex:1;border:0;background:transparent;border-radius:10px;font-size:22px;height:42px;cursor:pointer}" +
+        ".dr-tray button:active{transform:scale(.9);background:var(--surface,#fff)}" +
+        ".dr-next-btn{min-height:44px;width:100%}" +
+        ".v7-hide{display:none!important}" +
+        ".v7-ref-share{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;margin:0 0 10px;border-radius:12px;border:1px solid var(--line,#e2e8f0);background:var(--surface,#fff);font-size:13px;cursor:pointer}" +
+        ".v7-ref-share input{margin-top:3px;width:18px;height:18px;flex:none}" +
+        ".v7-ref-share strong{display:block;font-weight:700}" +
+        ".v7-ref-share small{display:block;color:var(--muted,#64748b);font-size:11.5px;margin-top:2px;line-height:1.35}";
+    document.head.appendChild(s);
+}
+
+/* lift the review card above the on-screen keyboard while typing in chat */
+function __v7BindKeyboardLift() {
+    if (V7.kbBound || !window.visualViewport) return;
+    V7.kbBound = true;
+    const upd = () => {
+        const o = document.getElementById("duel-review-overlay");
+        if (!o) return;
+        const vv = window.visualViewport;
+        const off = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        o.style.setProperty("--dr-kb", off + "px");
+    };
+    window.visualViewport.addEventListener("resize", upd);
+    window.visualViewport.addEventListener("scroll", upd);
+}
+
+/* ---------- canvas-only focus mode ---------- */
+function __v7FocusCanvas(on) {
+    if (!on) {
+        V7.hidden.forEach(el => { try { el.style.display = el.dataset.v7d || ""; delete el.dataset.v7d; } catch (_) {} });
+        const had = V7.hidden.length > 0;
+        V7.hidden = [];
+        if (had) safe(() => window.dispatchEvent(new Event("resize")));
+        return;
+    }
+    if (V7.hidden.length) return;
+    const frame = (typeof canvasFrame !== "undefined") ? canvasFrame : null;
+    if (!frame) return;
+    const hide = el => {
+        if (!el || el.nodeType !== 1 || el.contains(frame) || V7.hidden.indexOf(el) !== -1) return;
+        if (/^(SCRIPT|STYLE|LINK)$/.test(el.tagName)) return;
+        if (el.id === "online-count" || (el.querySelector && el.querySelector("#online-count"))) return; // keep the app header
+        el.dataset.v7d = el.style.display || "";
+        el.style.display = "none";
+        V7.hidden.push(el);
+    };
+    // everything that is not on the path from the canvas up to the page root
+    let node = frame;
+    while (node && node.parentElement && node.parentElement !== document.body) {
+        Array.from(node.parentElement.children).forEach(sib => { if (sib !== node) hide(sib); });
+        node = node.parentElement;
+    }
+    // chrome that may live outside that path
+    [".tool-dock", ".sheet-tabs", "#collab-chat-tool"].forEach(sel => document.querySelectorAll(sel).forEach(hide));
+    const nav = document.querySelector(".nav-item");
+    if (nav && nav.parentElement) hide(nav.parentElement);
+    safe(() => window.dispatchEvent(new Event("resize")));
+}
+
+function __v7SetReplaying(on) {
+    document.body.classList.toggle("duel-replaying", !!on);
+    if (on && typeof V7.setPanel === "function") safe(() => V7.setPanel(""));
+}
+document.addEventListener("pointerdown", () => {
+    if (document.body.classList.contains("duel-replaying")) V7.skip = true; // tap anywhere to skip the replay
+}, true);
+
+function __v7RemoveOverlayOnly() {
+    const chat = document.getElementById("collab-chat-overlay");
+    if (chat && chat.parentElement && chat.parentElement.id === "dr-chat-slot") {
+        safe(() => collabChatClose());
+        document.body.appendChild(chat);
+    }
+    document.getElementById("duel-review-overlay")?.remove();
+}
+
+/* ---------- entering the moment: canvas-only, no HUD, no leftover panels ---------- */
+const __v7PrevEnterReview = __duelEnterMomentReview;
+__duelEnterMomentReview = function () {
+    V7.endedAt = Date.now();
+    document.body.classList.add("duel-review-mode");
+    safe(() => { if (typeof selectShape === "function") selectShape(null); });
+    safe(() => collabChatClose());
+    safe(() => __duelSyncDockSlots(false));
+    safe(() => __v7FocusCanvas(true));
+    return __v7PrevEnterReview.apply(this, arguments);
+};
+
+/* "Time's up!" chip auto-hides after 5s and is never shown on top of the review overlay */
+const __v7PrevHudPaint = hudPaint;
+hudPaint = function () {
+    const r = __v7PrevHudPaint.apply(this, arguments);
+    const h = $("comp-hud");
+    if (h && (document.getElementById("duel-review-overlay") ||
+              document.body.classList.contains("duel-review-mode") ||
+              (compPhase === "ending" && V7.endedAt && Date.now() - V7.endedAt > V7_TIMES_UP_MS))) h.hidden = true;
+    return r;
+};
+
+/* reactions also work during the review (previously only while drawing) */
+__duelSendReaction = function (emoji) {
+    if (!collabChannel || (compPhase !== "running" && compPhase !== "ending") || !__duelReactionNames[emoji]) return;
+    collabSend("duel-reaction", { peerId: collabSelfKey, name: collabArtistName(), emoji, label: __duelReactionNames[emoji], id: compId });
+    __duelFloatReaction(emoji, __duelReactionNames[emoji], "You");
+    haptic(8);
+    if (compPhase === "running") __duelSetReactionTrayOpen(false);
+};
+
+/* hide Chat / React in the card when the teammate has left */
+const __v7PrevUpdateReview = __duelUpdateReviewUI;
+__duelUpdateReviewUI = function () {
+    const r = __v7PrevUpdateReview.apply(this, arguments);
+    const o = document.getElementById("duel-review-overlay");
+    if (o) {
+        const solo = __duelIsSoloRemaining();
+        o.querySelectorAll(".dr-chat-btn,.dr-react-btn").forEach(b => { b.hidden = solo; });
+        if (solo && V7.panel && typeof V7.setPanel === "function") V7.setPanel("");
+    }
+    return r;
+};
+
+/* ---------- revert the studio to normal once the duel is over / posted ---------- */
+function __v7RevertStudio() {
+    safe(() => __duelCloseReviewOverlay());
+    document.body.classList.remove("duel-replaying", "duel-review-mode", "comp-on", "comp-locked", "comp-ending");
+    V7.endedAt = 0;
+    document.getElementById("duel-reaction-float")?.remove();
+    safe(() => __duelSyncDockSlots(false));
+    safe(() => { if (typeof selectShape === "function") selectShape(null); });
+    safe(() => collabChatClose());
+    safe(() => {
+        studioScale = 1; studioPanX = 0; studioPanY = 0; studioRotation = 0; studioFlipX = false;
+        if (typeof applyStudioTransform === "function") applyStudioTransform();
+    });
+    safe(() => { if (typeof currentTool !== "undefined" && currentTool !== "brush" && typeof setTool === "function") setTool("brush"); });
+    safe(() => { const z = $("comp-zones"); if (z) z.hidden = true; });
+    safe(() => { const h = $("comp-hud"); if (h) h.hidden = true; });
+    safe(() => __v7FocusCanvas(false));
+    safe(() => redrawStudio());
+}
+const __v7PrevCompEnd = compEnd;
+compEnd = window.compEnd = function () {
+    const wasActive = compPhase !== "idle";
+    const r = __v7PrevCompEnd.apply(this, arguments);
+    if (wasActive) __v7RevertStudio();
+    return r;
+};
+
+/* ---------- paper tint: off in team rooms and duels ---------- */
+hook("setPaper", o => function (col, silent) {
+    if (!silent && __v7InRoom()) { showToast("Paper color is off in team rooms and duels"); return; }
+    return o.apply(this, arguments);
+});
+function __v7HideWithLabel(el, lock) {
+    if (!el) return;
+    el.classList.toggle("v7-hide", lock);
+    const prev = el.previousElementSibling;
+    if (prev && /paper/i.test(prev.textContent || "") && (prev.textContent || "").length < 40) prev.classList.toggle("v7-hide", lock);
+}
+function __v7PaperLock() {
+    const lock = __v7InRoom();
+    const list = $("paper-list");
+    if (list) {
+        const parent = list.parentElement;
+        const wrapOnly = parent && parent.children.length <= 2 && /paper/i.test(parent.textContent || "") && (parent.textContent || "").length < 60;
+        if (wrapOnly) __v7HideWithLabel(parent, lock); else __v7HideWithLabel(list, lock);
+    }
+    // keep every artist on plain white while in a room (a snapshot/draft restore must not re-tint the shared canvas)
+    if (lock && typeof paperBg !== "undefined" && paperBg !== "#ffffff") safe(() => setPaper("#ffffff", true));
+}
+
+/* ---------- tracing image: share with teammate (optional) ---------- */
+const __v7PrevRefInRoom = refInRoom;
+refInRoom = function () { return __v7RefShare && __v7PrevRefInRoom.apply(this, arguments); };
+const __v7PrevRefChunk = refRecvChunk;
+refRecvChunk = function () { if (!__v7RefShare) return; return __v7PrevRefChunk.apply(this, arguments); };
+const __v7PrevRefMeta = refRecvMeta;
+refRecvMeta = function () { if (!__v7RefShare) return; return __v7PrevRefMeta.apply(this, arguments); };
+
+function __v7SetRefShare(on) {
+    on = !!on;
+    if (on === __v7RefShare) return;
+    __v7RefShare = on;
+    try { localStorage.setItem(V7_REF_SHARE_KEY, on ? "1" : "0"); } catch (_) {}
+    if (collabChannel) {
+        if (!on) {
+            // pull back an image we had shared; a teammate's own image is left alone
+            if (refState.loaded && refImgId && String(refImgId).indexOf(collabSelfKey) === 0) {
+                collabSend("ref-meta", Object.assign(refMeta(), { loaded: false }));
+            }
+            refImgKey = ""; refLast = "";
+        } else {
+            refLast = ""; refImgKey = ""; refAsked = false;
+            collabSend("ref-request", { peerId: collabSelfKey });
+        }
+    }
+    showToast(on ? "Tracing image is shared with your teammate" : "Tracing image stays private to you");
+}
+function __v7RefRow() {
+    let row = $("v7-ref-share-row");
+    if (!row) {
+        const host = $("pane-ref") || ($("ref-controls") && $("ref-controls").parentElement);
+        if (!host) return;
+        __v7Style();
+        row = document.createElement("label");
+        row.id = "v7-ref-share-row";
+        row.className = "v7-ref-share";
+        row.innerHTML = '<input type="checkbox" id="v7-ref-share-cb"><span><strong>Share tracing image with teammate</strong><small>Turn off to keep your tracing image on your device only.</small></span>';
+        host.insertBefore(row, host.firstChild);
+        row.querySelector("input").addEventListener("change", e => __v7SetRefShare(e.target.checked));
+    }
+    const cb = row.querySelector("input");
+    if (cb.checked !== __v7RefShare) cb.checked = __v7RefShare;
+    row.classList.toggle("v7-hide", !collabChannel || compPhase !== "idle"); // only meaningful inside a team room
+}
+
+/* ---------- shapes: sync edits + deletes ---------- */
+(function v7ShapeSync() {
+    let timer = 0, pending = null;
+    const send = stroke => {
+        if (!collabChannel || !stroke || typeof stroke.__collabId !== "string") return;
+        const payload = { peerId: collabSelfKey, groupId: stroke.__collabGroupId || stroke.__collabId, strokes: collabStrokeCopies([stroke]) };
+        const raw = JSON.stringify(payload);
+        if (raw.length <= 100000) collabSend("stroke-commit", payload);
+        else sendCollabChunked("stroke-commit", raw);
+    };
+    const queue = stroke => {
+        pending = stroke;
+        if (timer) return;
+        timer = setTimeout(() => { timer = 0; const s = pending; pending = null; send(s); }, 70); // trailing send = final state always goes out
+    };
+    // move / resize / rotate / recolor / fill-toggle of an existing shape
+    hook("commitShapeEdit", o => function (lyr) {
+        const r = o.apply(this, arguments);
+        safe(() => { if (collabChannel && lyr && lyr.stroke) queue(lyr.stroke); });
+        return r;
+    });
+    // deleting a shape removes it for the teammate too
+    hook("deleteSelectedShape", o => function () {
+        const sh = selectedShape();
+        const id = sh && sh.stroke && sh.stroke.__collabId;
+        if (!id || !collabChannel || typeof window.askConsent !== "function") return o.apply(this, arguments);
+        const origAsk = window.askConsent;
+        window.askConsent = function (title, msg, onOk, opts) {
+            window.askConsent = origAsk;
+            return origAsk.call(this, title, msg, function () {
+                const out = onOk.apply(this, arguments);
+                safe(() => collabSend("stroke-remove", { peerId: collabSelfKey, strokeId: id }));
+                return out;
+            }, opts);
+        };
+        try { return o.apply(this, arguments); } finally { window.askConsent = origAsk; }
+    });
+    // when the teammate edits/removes a shape, refresh the selection handles here
+    hook("applyCollabStrokeCommit", o => function () {
+        const r = o.apply(this, arguments);
+        safe(() => updateShapeOverlay());
+        return r;
+    });
+    hook("receiveCollabStrokeRemoval", o => function () {
+        const r = o.apply(this, arguments);
+        safe(() => updateShapeOverlay());
+        return r;
+    });
+})();
+
+/* ---------- housekeeping tick ---------- */
+setInterval(() => {
+    safe(__v7PaperLock);
+    safe(__v7RefRow);
+}, 400);
+/* ARTCHER_PATCH_V7_END */
+
+/* ARTCHER_PATCH_V8_START
+   Duel moment review on laptop / tablet:
+   - canvas on the left, "Duel moment" card on the right with the team chat open below it
+   - phones keep the existing bottom-card layout
+   - reactions: spammable, Google-Meet-style floating emojis (with name chips)
+   ====================================================================== */
+(function () {
+    if (window.__artcherV8) return;
+    window.__artcherV8 = true;
+    var guard = function (fn) { try { return fn(); } catch (e) { console.error("ARTcher patch v8:", e); } };
+
+    /* a few more reactions (shared by the review tray and the in-duel tray) */
+    guard(function () {
+        Object.assign(__duelReactionNames, {
+            "\u2764\uFE0F": "Love",
+            "\uD83D\uDC4F": "Clap",
+            "\uD83C\uDF89": "Party"
+        });
+    });
+
+    /* ---------- layout helpers ---------- */
+    function isWide() {
+        return !!(window.matchMedia && window.matchMedia("(min-width: 700px) and (min-height: 520px)").matches);
+    }
+    function panelW() { return Math.min(400, Math.max(320, window.innerWidth * 0.30)); }
+
+    function injectStyle() {
+        if (document.getElementById("v8-style")) return;
+        var s = document.createElement("style");
+        s.id = "v8-style";
+        s.textContent = [
+            /* ---- side-by-side review (laptop / tablet) ---- */
+            "body.dr-side-on{--dr-w:clamp(320px,30vw,400px)}",
+            "body.dr-pad #view-draw{box-sizing:border-box;padding-right:calc(var(--dr-w) + 28px)}",
+            "#duel-review-overlay.dr-side{left:auto;right:16px;top:calc(env(safe-area-inset-top,0px) + 76px);bottom:16px;transform:none;width:var(--dr-w);gap:12px}",
+            "#duel-review-overlay.dr-side .dr-card{flex:none}",
+            "#duel-review-overlay.dr-side #dr-chat-slot{order:2;flex:1 1 0;min-height:0;display:flex;flex-direction:column}",
+            "#duel-review-overlay.dr-side.dr-solo #dr-chat-slot{display:none}",
+            "#duel-review-overlay.dr-side #collab-chat-overlay{flex:1 1 0;min-height:0;animation:none;box-shadow:0 12px 32px rgba(15,23,42,.16)}",
+            "#duel-review-overlay.dr-side #collab-chat-list{flex:1 1 0;height:auto;min-height:0}",
+            "#duel-review-overlay.dr-side #collab-chat-close{display:none}",
+            "#duel-review-overlay.dr-side .dr-tools{grid-template-columns:1fr;order:1}",
+            "#duel-review-overlay.dr-side .dr-chat-btn,#duel-review-overlay.dr-side .dr-react-btn{display:none}",
+            "#duel-review-overlay.dr-side .dr-tray,#duel-review-overlay.dr-side .dr-tray[hidden]{display:flex!important;order:2;gap:2px}",
+            "#duel-review-overlay.dr-side .dr-tray button{font-size:24px;height:46px;border-radius:12px;transition:transform .1s,background .1s;touch-action:manipulation}",
+            "#duel-review-overlay.dr-side .dr-tray button:hover{background:var(--surface,#fff);transform:translateY(-2px)}",
+            "#duel-review-overlay.dr-side .dr-tray button:active{transform:scale(.88)}",
+            "#duel-review-overlay.dr-side .dr-next-btn{order:3}",
+            /* ---- Meet-style floating reactions ---- */
+            "#duel-reaction-float.v8-react-layer{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:1400}",
+            ".v8-react{position:absolute;bottom:calc(14px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;align-items:center;gap:3px;will-change:transform,opacity;filter:drop-shadow(0 4px 8px rgba(15,23,42,.28))}",
+            ".v8-react i{font-style:normal;font-size:var(--v8-s,38px);line-height:1}",
+            ".v8-react b{font:700 11px/1 system-ui,sans-serif;color:#fff;background:rgba(15,23,42,.78);padding:3px 8px;border-radius:999px;white-space:nowrap;max-width:120px;overflow:hidden;text-overflow:ellipsis}"
+        ].join("\n");
+        document.head.appendChild(s);
+    }
+
+    /* ---------- canvas + panel are centred together; panel hugs the canvas (not a floating overlay) ---------- */
+    var placing = false;
+    function resetCanvas() {
+        var f = document.getElementById("canvas-frame");
+        if (f) f.style.removeProperty("translate");
+        document.body.classList.remove("dr-pad");
+    }
+    function placePanel(o) {
+        if (placing) return true;
+        placing = true;
+        try {
+            var props = ["left", "top", "height", "bottom", "right", "width"];
+            var clear = function () { props.forEach(function (p) { o.style.removeProperty(p); }); };
+            if (!o.classList.contains("dr-side")) { clear(); resetCanvas(); return true; }
+            var f = document.getElementById("canvas-frame");
+            if (!f) { clear(); return false; }
+            var vw = window.innerWidth, vh = window.innerHeight;
+            f.style.removeProperty("translate");
+            document.body.classList.remove("dr-pad");
+            var r = f.getBoundingClientRect();
+            if (!r.width) { clear(); return false; }
+            var pw = panelW();
+            if (r.right + 16 + pw > vw - 12) {              // not enough room beside the canvas: make room
+                document.body.classList.add("dr-pad");
+                r = f.getBoundingClientRect();
+            }
+            if (r.right + 16 + pw > vw - 12) pw = vw - 12 - r.right - 16;
+            if (pw < 260) { clear(); resetCanvas(); return false; }
+            var L = Math.max(12, (vw - (r.width + 16 + pw)) / 2);   // centre the canvas + panel group
+            var dx = Math.round(L - r.left);
+            f.style.setProperty("translate", dx + "px 0px");
+            var top = Math.max(r.top, 70);
+            o.style.setProperty("left", Math.round(r.left + dx + r.width + 16) + "px");
+            o.style.setProperty("right", "auto");
+            o.style.setProperty("width", Math.round(pw) + "px");
+            o.style.setProperty("top", Math.round(top) + "px");
+            o.style.setProperty("bottom", "auto");
+            o.style.setProperty("height", Math.round(Math.max(320, vh - top - 16)) + "px");
+            return true;
+        } finally { placing = false; }
+    }
+    var frameWatch = null;
+    function watchFrame() {
+        var f = document.getElementById("canvas-frame");
+        if (!f || frameWatch === f || !window.ResizeObserver) return;
+        frameWatch = f;
+        new ResizeObserver(function () {
+            var o = document.getElementById("duel-review-overlay");
+            if (o) guard(function () { placePanel(o); });
+        }).observe(f);
+    }
+
+    /* ---------- keep the review overlay in the right mode ---------- */
+    function syncReview() {
+        var o = document.getElementById("duel-review-overlay");
+        if (!o) { document.body.classList.remove("dr-side-on"); return; }
+        var wide = isWide();
+        var solo = typeof __duelIsSoloRemaining === "function" && __duelIsSoloRemaining();
+        o.classList.toggle("dr-side", wide);
+        o.classList.toggle("dr-solo", solo);
+        document.body.classList.toggle("dr-side-on", wide);
+        if (!wide) resetCanvas();
+        watchFrame();
+        if (wide && placePanel(o) === false) {          // canvas + panel cannot fit side by side: use the phone layout
+            wide = false;
+            o.classList.remove("dr-side");
+            document.body.classList.remove("dr-side-on");
+            resetCanvas();
+        }
+        setTimeout(function () { var q = document.getElementById("duel-review-overlay"); if (q && q.classList.contains("dr-side")) guard(function () { placePanel(q); }); }, 250);
+        var tray = o.querySelector(".dr-tray");
+        if (tray) {
+            if (wide) {                                   // emoji bar is always visible beside the canvas
+                tray.hidden = false;
+                if (!tray.__v8) {
+                    tray.__v8 = 1;
+                    new MutationObserver(function () {
+                        if (o.classList.contains("dr-side") && tray.hidden) tray.hidden = false;
+                    }).observe(tray, { attributes: true, attributeFilter: ["hidden"] });
+                }
+            } else { tray.hidden = (typeof V7 === "undefined" || V7.panel !== "react"); }
+        }
+        if (!wide || typeof collabChatIsOpen !== "function") return;
+        var busy = document.body.classList.contains("duel-replaying") || (typeof __duelReplayBusy !== "undefined" && __duelReplayBusy);
+        if (solo) { if (collabChatIsOpen()) guard(collabChatClose); return; }
+        if (!busy && typeof collabChannel !== "undefined" && collabChannel && !collabChatIsOpen()) guard(collabChatOpen);
+    }
+
+    if (typeof __duelShowReviewOverlay === "function") {
+        var prevShow = __duelShowReviewOverlay;
+        __duelShowReviewOverlay = function () {
+            injectStyle();
+            document.body.classList.toggle("dr-side-on", isWide());
+            var r = prevShow.apply(this, arguments);
+            guard(syncReview);
+            return r;
+        };
+    }
+    if (typeof __duelUpdateReviewUI === "function") {
+        var prevUpd = __duelUpdateReviewUI;
+        __duelUpdateReviewUI = function () {
+            var r = prevUpd.apply(this, arguments);
+            guard(syncReview);
+            return r;
+        };
+    }
+    if (typeof __duelCloseReviewOverlay === "function") {
+        var prevClose = __duelCloseReviewOverlay;
+        __duelCloseReviewOverlay = function () {
+            var r = prevClose.apply(this, arguments);
+            document.body.classList.remove("dr-side-on");
+            resetCanvas();
+            return r;
+        };
+    }
+    /* safety net: whenever the review overlay appears, apply the layout (works even if the wrappers above could not bind) */
+    guard(function () {
+        new MutationObserver(function () {
+            var o = document.getElementById("duel-review-overlay");
+            if (o && !o.__v8) { o.__v8 = 1; injectStyle(); guard(syncReview); }
+            if (!o && document.body.classList.contains("dr-side-on")) { document.body.classList.remove("dr-side-on"); resetCanvas(); }
+        }).observe(document.body, { childList: true });
+    });
+    console.log("ARTcher patch v8 active");
+    var rz = 0;
+    window.addEventListener("resize", function () {
+        cancelAnimationFrame(rz);
+        rz = requestAnimationFrame(function () { guard(syncReview); });
+    });
+    /* chat stays open next to the canvas: Esc must not close it */
+    window.addEventListener("keydown", function (e) {
+        if (e.key === "Escape" && document.querySelector("#duel-review-overlay.dr-side")) e.stopImmediatePropagation();
+    }, true);
+
+    /* ---------- Meet-style floating reactions ---------- */
+    var reduceMotion = function () {
+        return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+    };
+
+    function floatOne(emoji, name) {
+        injectStyle();
+        var layer = document.getElementById("duel-reaction-float");
+        if (layer && !layer.classList.contains("v8-react-layer")) { layer.remove(); layer = null; }
+        if (!layer) {
+            layer = document.createElement("div");
+            layer.id = "duel-reaction-float";
+            layer.className = "v8-react-layer";
+            document.body.appendChild(layer);
+        }
+        while (layer.childElementCount > 60) layer.firstElementChild.remove();
+
+        var vw = window.innerWidth, vh = window.innerHeight;
+        var xMin = vw * 0.06, xMax = vw * 0.94;
+        if (document.body.classList.contains("dr-side-on")) {   // stay over the canvas, not the side panel
+            var cf = document.getElementById("canvas-frame"), cr = cf && cf.getBoundingClientRect();
+            if (cr && cr.width > 120) { xMin = cr.left + 24; xMax = cr.right - 24; }
+            else { xMin = 36; xMax = Math.max(xMin + 40, vw - panelW() - 70); }
+        }
+        var calm = reduceMotion();
+        var x = xMin + Math.random() * (xMax - xMin);
+        var rise = Math.min(vh - 140, vh * (0.5 + Math.random() * 0.28)) * (calm ? 0.4 : 1);
+        var sway = calm ? 0 : (Math.random() * 2 - 1) * 70;
+        var rot = calm ? 0 : (Math.random() * 30 - 15);
+        var dur = (2400 + Math.random() * 1400) * (calm ? 0.6 : 1);
+
+        var el = document.createElement("div");
+        el.className = "v8-react";
+        el.style.left = x + "px";
+        el.style.setProperty("--v8-s", (30 + Math.random() * 16) + "px");
+        var ic = document.createElement("i");
+        ic.textContent = emoji;
+        el.appendChild(ic);
+        if (name) {
+            var chip = document.createElement("b");
+            chip.textContent = name;
+            el.appendChild(chip);
+        }
+        layer.appendChild(el);
+
+        if (!el.animate) { setTimeout(function () { el.remove(); }, 1200); return; }
+        var t = function (px, py, r, s) {
+            return "translateX(-50%) translate(" + px + "px," + (-py) + "px) rotate(" + r + "deg) scale(" + s + ")";
+        };
+        var a = el.animate([
+            { transform: t(0, 0, 0, 0.4), opacity: 0 },
+            { transform: t(sway * 0.3, rise * 0.12, rot * 0.4, 1.2), opacity: 1, offset: 0.12 },
+            { transform: t(-sway * 0.5, rise * 0.55, rot * -0.3, 1), opacity: 1, offset: 0.6 },
+            { transform: t(sway, rise, rot, 0.9), opacity: 0 }
+        ], { duration: dur, easing: "cubic-bezier(.22,.61,.36,1)", fill: "forwards" });
+        a.onfinish = a.oncancel = function () { el.remove(); };
+    }
+
+    __duelFloatReaction = function (emoji, label, name) { floatOne(emoji, name); };
+
+    /* sending: every tap floats instantly; network sends are batched so spamming never floods the channel */
+    var pend = {}, flushTimer = 0;
+    function flush() {
+        flushTimer = 0;
+        Object.keys(pend).forEach(function (e) {
+            var n = Math.min(pend[e], 8);
+            delete pend[e];
+            if (!collabChannel || !__duelReactionNames[e]) return;
+            collabSend("duel-reaction", {
+                peerId: collabSelfKey, name: collabArtistName(), emoji: e,
+                label: __duelReactionNames[e], id: compId, count: n
+            });
+        });
+    }
+    __duelSendReaction = function (emoji) {
+        if (!collabChannel || (compPhase !== "running" && compPhase !== "ending") || !__duelReactionNames[emoji]) return;
+        floatOne(emoji, "You");
+        guard(function () { haptic(8); });
+        pend[emoji] = (pend[emoji] || 0) + 1;
+        if (!flushTimer) flushTimer = setTimeout(flush, 140);   // tray stays open so you can keep tapping
+    };
+    window.duelSendReaction = __duelSendReaction;
+
+    var lastPing = 0;
+    __duelReceiveReaction = function (p) {
+        if (!p || p.peerId === collabSelfKey || p.id !== compId || !__duelReactionNames[p.emoji]) return;
+        var n = Math.max(1, Math.min(8, parseInt(p.count, 10) || 1));
+        var name = String(p.name || "Teammate").slice(0, 24);
+        for (var i = 0; i < n; i++) {
+            (function (d) { setTimeout(function () { floatOne(p.emoji, name); }, d); })(i * 90);
+        }
+        var now = Date.now();
+        if (now - lastPing > 700) { lastPing = now; guard(function () { __duelSound("notify"); }); }
+    };
+})();
+/* ARTCHER_PATCH_V8_END */
+
 
 })();
 /* ARTCHER_PATCH_V5_END */
@@ -17292,3 +17921,4 @@ if (KNOWN.some(k => here.has(k))) handle(location.href, { boot: true });
     }
 })();
 /* __ARTCHER_TEAM_TOPIC_CANVAS_V1_END__ */
+
