@@ -3236,7 +3236,7 @@ clampStudioPan();   // pan stays free at 100% too; tap the zoom % label to recen
                                     return;
                                 }
                                 updateCollabUI("connected", "Connected");
-                                if (!collabIsHost) updateCollabUI("connecting", "Syncing shared drawing…");
+                                if (!collabIsHost) updateCollabUI("connected", "Connected · syncing shared drawing…");
 collabChatJoined();
                                 if (!collabIsHost) {
                                     setTimeout(() => {
@@ -5799,7 +5799,8 @@ Object.assign(window, { startCollaboration, leaveCollaboration, copyCollabInvite
                         function createWallTile(entry, animate = false, isNewArrival = false) {
                             const stage = document.getElementById("wall-stage");
                             const tile = document.createElement("div");
-                            tile.className = "wall-tile" + (entry._pending ? " pending" : "") + (isNewArrival ? " just-arrived" : "");
+                            const isTeamArtwork = typeof entry.author === "string" && entry.author.includes(" × ");
+                            tile.className = "wall-tile" + (entry._pending ? " pending" : "") + (isNewArrival ? " just-arrived" : "") + (isTeamArtwork ? " wall-tile-team" : "");
                             tile.dataset.id = entry.id;
                             tile.style.left = entry.gx * CELL_SIZE + "px";
                             tile.style.top = entry.gy * CELL_SIZE + "px";
@@ -5810,6 +5811,13 @@ Object.assign(window, { startCollaboration, leaveCollaboration, copyCollabInvite
                             tag.className = "wall-tile-tag";
                             tag.textContent = (entry.author || "Anonymous") + (entry._pending ? " · not uploaded" : "");
                             tile.appendChild(tag);
+                            if (isTeamArtwork) {
+                                const teamBadge = document.createElement("div");
+                                teamBadge.className = "wall-team-stamp";
+                                teamBadge.textContent = "✦ TEAM ART";
+                                teamBadge.setAttribute("aria-label", "Team artwork");
+                                tile.appendChild(teamBadge);
+                            }
                             const pill = document.createElement("div");
                             pill.className = "wall-tile-react";
                             tile.appendChild(pill);
@@ -12580,10 +12588,13 @@ function hook(name, make) {
 /* ======================================================================
    STATE
 ====================================================================== */
-const COMP_MS = 10 * 60 * 1000;
+const COMP_DURATIONS = [10, 15, 20, 30];
+let compDurationMinutes = 10;
+let compDurationMs = compDurationMinutes * 60 * 1000;
 let compPhase = "idle";            // idle | invited | countdown | running | ending
 let compZone = null;               // "L" (host) | "R" (guest)
 let compId = "", compCat = "", compEndAt = 0, compInviteTimer = 0, compInvitePulse = 0, compGuestTimer = 0, compPosting = false;
+let compEarlyVotes = { host: false, guest: false }, compEarlyPostTimer = 0;
 let compSig = "", postScopeSig = "";
 let refLast = "", refImgKey = "", refImgId = "", refSendBusy = false, refAsked = false;
 let refImgLoading = false, refRequestedFor = "", refRxMeta = null;
@@ -12894,6 +12905,7 @@ button.is-locked,.is-locked{opacity:.45}
 #pane-post #submit-btn{width:100%;padding:13px 18px!important;border:0!important;border-radius:12px!important;font-size:14.5px!important;font-weight:800!important;letter-spacing:.01em;color:#fff!important;background:var(--accent,#1d4ed8)!important;box-shadow:0 2px 8px rgba(15,23,42,.12)!important;transition:transform .1s,opacity .15s}
 #pane-post #submit-btn:not(:disabled):active{transform:scale(.99)}
 #pane-post #submit-btn:disabled{background:#e2e8f0!important;color:#94a3b8!important;box-shadow:none!important}
+.comp-post-lock-note{margin:0 0 10px;padding:10px 12px;border:1px solid #fcd34d;border-radius:12px;background:#fffbeb;color:#92400e;font-size:12px;font-weight:700;line-height:1.45}
 .ps-util-head{display:flex;align-items:center;justify-content:space-between;margin:14px 2px 7px;padding-top:12px;border-top:1px solid #e2e8f0}
 #pane-post .sheet-actions,#pane-post .post-actions{margin-top:0!important;padding-top:0!important;border-top:0!important}
 
@@ -12950,6 +12962,7 @@ body.comp-on .tool-btn[data-tool="fill"],body.comp-on .tool-btn[data-tool="shape
 .sheet-tab{flex:none}
 .sheet-tab[data-pane="compete"]{display:inline-flex;align-items:center;justify-content:center;gap:6px}
 .sheet-tab.has-alert{animation:cpPulse 1s infinite;box-shadow:0 0 0 2px var(--accent,#1d4ed8)}
+.sheet-tab[data-pane="compete"].is-locked{opacity:.42;cursor:not-allowed}
 
 /* ---------- 6. did you know / rotating tips card below sheet ---------- */
 #art-tips-card{display:flex;align-items:flex-start;gap:10px;width:100%;max-width:100%;min-width:0;margin-top:10px;padding:11px 13px;border-radius:12px;border:1px solid #e2e8f0;background:var(--surface,#fff);color:var(--ink,#0f172a);box-sizing:border-box}
@@ -13347,12 +13360,45 @@ function compBlocks() { return compPhase === "countdown" || compPhase === "runni
 function setPhase(p) { compPhase = p; compApply(); }
 function compApply() {
     const active = compBlocks();
+    const lockedTab = compPhase === "idle" && !canCompete();
     document.body.classList.toggle("comp-on", active);
     document.body.classList.toggle("comp-locked", compPhase === "countdown" || compPhase === "ending");
+    document.body.classList.toggle("comp-ending", compPhase === "ending");
     const ctab = document.querySelector('.sheet-tab[data-pane="compete"]');
-    if (ctab) ctab.classList.toggle("has-alert", compPhase === "invited" && !collabIsHost);
+    if (ctab) {
+        ctab.classList.toggle("has-alert", compPhase === "invited" && !collabIsHost);
+        ctab.classList.toggle("is-locked", lockedTab);
+        ctab.setAttribute("aria-disabled", lockedTab ? "true" : "false");
+        ctab.title = lockedTab ? "Requires 2 artists in a Team room" : "";
+    }
+    if (lockedTab && $("pane-compete")?.classList.contains("active") && typeof setDrawTab === "function") {
+        setDrawTab("team");
+    }
     paintZones();
     hudPaint();
+    compApplyPostLock();
+}
+function compApplyPostLock() {
+    const pane = $("pane-post");
+    if (!pane) return;
+    const locked = compPhase !== "idle";
+    pane.classList.toggle("comp-post-locked", locked);
+    pane.querySelectorAll("input, select, textarea, button").forEach(el => {
+        if (el.closest(".sheet-tabs")) return;
+        if (locked) {
+            if (!el.hasAttribute("data-comp-was-disabled")) el.setAttribute("data-comp-was-disabled", el.disabled ? "1" : "0");
+            el.disabled = true;
+        } else if (el.hasAttribute("data-comp-was-disabled")) {
+            el.disabled = el.getAttribute("data-comp-was-disabled") === "1";
+            el.removeAttribute("data-comp-was-disabled");
+        }
+    });
+    let note = pane.querySelector(".comp-post-lock-note");
+    if (locked && !note) {
+        note = mk("div", "comp-post-lock-note", "Posting is paused during a duel. Your shared artwork will be posted automatically when the duel ends.");
+        const form = pane.querySelector("#submit-btn")?.parentElement || pane;
+        form.insertBefore(note, form.firstChild);
+    } else if (!locked && note) note.remove();
 }
 function roomCount() { try { return collabChannel ? Object.keys(collabChannel.presenceState()).length : 0; } catch (e) { return 0; } }
 function compNames() {
@@ -13377,6 +13423,18 @@ function compRadius() {
     const m = { pen: 0.5, dashed: 0.5, marker: 0.7, highlighter: 1.2, spray: 1.6 }[currentBrushKind] || 0.5;
     return Math.min(120, currentSize * m + 1);
 }
+
+function canCompete() {
+    return !!collabChannel && roomCount() >= 2;
+}
+
+hook("setDrawTab", o => function (pane) {
+    if (pane === "compete" && compPhase === "idle" && !canCompete()) {
+        showToast("Compete needs at least 2 artists in a Team room");
+        return;
+    }
+    return o.apply(this, arguments);
+});
 
 /* keep every stroke inside the artist's own half */
 hook("getCanvasPoint", o => function () {
@@ -13467,6 +13525,20 @@ function paintZones() {
     });
 }
 function buildCompUI() {
+    if (!$("comp-team-visual-styles")) {
+        const style = document.createElement("style");
+        style.id = "comp-team-visual-styles";
+        style.textContent = `
+            .cz.theirs { backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); background: rgba(15,23,42,.16); }
+            .cz.mine { backdrop-filter: none; -webkit-backdrop-filter: none; }
+            body.comp-ending .cz.theirs { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; background: transparent !important; }
+            .cp-duration-row { display:flex; flex-wrap:wrap; gap:7px; margin:8px 0 4px; }
+            .cp-duration-btn { flex:1 1 54px; min-width:54px; }
+            .cp-duration-btn.active { color:#fff!important; background:#1d4ed8!important; border-color:#1d4ed8!important; box-shadow:0 0 0 2px rgba(29,78,216,.18); }
+            .wall-team-stamp { position:absolute; z-index:5; top:8px; right:7px; padding:4px 7px; border:2px solid #fff; border-radius:4px; background:#b45309; color:#fff; font:900 9px/1 Inter,sans-serif; letter-spacing:.8px; transform:rotate(5deg); box-shadow:0 2px 7px rgba(15,23,42,.3); pointer-events:none; }
+        `;
+        document.head.appendChild(style);
+    }
     if (!$("comp-hud")) {
         const h = mk("div"); h.id = "comp-hud"; h.hidden = true;
         h.innerHTML = '<span class="ch-cat"></span><span class="ch-time"></span><span class="ch-side"></span>';
@@ -13482,7 +13554,7 @@ function buildCompUI() {
         m.innerHTML = '<div class="cim-box" role="dialog" aria-modal="true" aria-labelledby="cim-title">' +
             '<h3 class="cim-title" id="cim-title">Duel Invitation</h3>' +
             '<div class="cim-topic" id="cim-topic"></div>' +
-            '<p class="cim-desc">10 minutes on a split canvas (you draw on the right half). When time is up, the finished drawing is posted to the wall by the host as a shared piece.</p>' +
+            '<p class="cim-desc">' + compDurationMinutes + ' minutes on a split canvas (you draw on the right half). When time is up, the finished drawing is posted to the wall by the host as a shared piece.</p>' +
             '<div class="cp-row">' +
             '<button type="button" class="cp-btn danger" id="cim-decline">Decline</button>' +
             '<button type="button" class="cp-btn primary" id="cim-accept">Join Duel</button>' +
@@ -13506,7 +13578,7 @@ function hudPaint() {
     if (!h) return;
     h.hidden = !compBlocks();
     if (h.hidden) return;
-    const left = compPhase === "running" ? Math.max(0, compEndAt - Date.now()) : compPhase === "ending" ? 0 : COMP_MS;
+    const left = compPhase === "running" ? Math.max(0, compEndAt - Date.now()) : compPhase === "ending" ? 0 : compDurationMs;
     const s = Math.ceil(left / 1000);
     const mm = String(Math.floor(s / 60)).padStart(2, "0"), ss = String(s % 60).padStart(2, "0");
     h.querySelector(".ch-cat").textContent = compCat;
@@ -13524,7 +13596,7 @@ function beginInviteAsHost(cat) {
     renderComp();
     const sendInvite = () => {
         if (compPhase === "invited" && collabChannel) {
-            collabSend("comp-invite", { peerId: collabSelfKey, id: compId, cat: compCat });
+            collabSend("comp-invite", { peerId: collabSelfKey, id: compId, cat: compCat, duration: compDurationMinutes });
         }
     };
     sendInvite();
@@ -13545,13 +13617,22 @@ function compStartClick() {
     const cat = compPreCat;
     if (typeof askConsent === "function") {
         askConsent("Start the competition?",
-            "Topic: \"" + cat + "\". Both artists get 10 minutes on a split canvas. The shared canvas is cleared and the finished drawing is posted to the wall automatically.",
+            "Topic: \"" + cat + "\". Both artists get " + compDurationMinutes + " minutes on a split canvas. The shared canvas is cleared and the finished drawing is posted to the wall automatically.",
             () => beginInviteAsHost(cat),
             { okLabel: "Send invite" });
     } else {
         beginInviteAsHost(cat);
     }
 }
+function compSetDuration(value) {
+    const minutes = Number(value);
+    if (!collabIsHost || compPhase !== "idle" || !COMP_DURATIONS.includes(minutes)) return;
+    compDurationMinutes = minutes;
+    compDurationMs = minutes * 60 * 1000;
+    renderComp();
+}
+window.compSetDuration = compSetDuration;
+
 function compReroll() {
     if (compPhase !== "idle") return;
     compPreCat = pickCat(compPreCat);
@@ -13597,6 +13678,9 @@ function compRecvInvite(p) {
     if (compPhase !== "idle") return;
     compId = p.id;
     compCat = String(p.cat || "").slice(0, 80);
+    const inviteDuration = Number(p.duration);
+    compDurationMinutes = COMP_DURATIONS.includes(inviteDuration) ? inviteDuration : 10;
+    compDurationMs = compDurationMinutes * 60 * 1000;
     setPhase("invited");
     renderComp();
     haptic(25);
@@ -13627,7 +13711,7 @@ function compRecvAccept(p) {
     clearInterval(compInvitePulse);
     clearCanvas(true);
     setPaper("#ffffff", true);
-    collabSend("comp-go", { peerId: collabSelfKey, id: compId, cat: compCat });
+    collabSend("comp-go", { peerId: collabSelfKey, id: compId, cat: compCat, duration: compDurationMinutes });
     compBeginLocal("L");
 }
 function compRecvGo(p) {
@@ -13638,11 +13722,16 @@ function compRecvGo(p) {
     clearTimeout(compInviteTimer);
     showInviteModal(false);
     if (p.cat) compCat = String(p.cat).slice(0, 80);
+    const receivedDuration = Number(p.duration);
+    compDurationMinutes = COMP_DURATIONS.includes(receivedDuration) ? receivedDuration : 10;
+    compDurationMs = compDurationMinutes * 60 * 1000;
     compClearSharedLocal();
     setPaper("#ffffff", true);
     compBeginLocal("R");
 }
 function compBeginLocal(zone) {
+    compEarlyVotes = { host: false, guest: false };
+    clearTimeout(compEarlyPostTimer);
     let g = 0;
     while (symmetryMode !== "none" && g++ < 4) cycleSymmetry();
     setTool("brush");
@@ -13673,7 +13762,7 @@ async function compCountdown(runId) {
     await sleep(650);
     box.hidden = true;
     if (compId !== runId || compPhase !== "countdown") return;
-    compEndAt = Date.now() + COMP_MS;
+    compEndAt = Date.now() + compDurationMs;
     setPhase("running");
     renderComp();
 }
@@ -13689,6 +13778,41 @@ function compFinish() {
         compGuestTimer = setTimeout(() => { if (compPhase === "ending") compEnd("The host didn't finish posting"); }, 25000);
     }
 }
+function compFinishEarlyClick() {
+    if (compPhase !== "running" || !collabChannel) return;
+    const role = collabIsHost ? "host" : "guest";
+    if (compEarlyVotes[role]) return;
+    const approve = () => {
+        if (compPhase !== "running" || compEarlyVotes[role]) return;
+        compEarlyVotes[role] = true;
+        collabSend("comp-finish-vote", { peerId: collabSelfKey, id: compId });
+        showToast("Your consent is recorded. Waiting for the other artist…");
+        renderComp();
+        compCheckEarlyFinish();
+    };
+    if (typeof askConsent === "function") {
+        askConsent("Finish the duel early?", "The duel will end and the shared drawing will be posted only if both artists agree.", approve, { okLabel: "Agree to finish" });
+    } else approve();
+}
+function compRecvFinishVote(p) {
+    if (!collabChannel || !p || p.peerId === collabSelfKey || p.id !== compId || compPhase !== "running") return;
+    compEarlyVotes[collabIsHost ? "guest" : "host"] = true;
+    renderComp();
+    compCheckEarlyFinish();
+}
+function compCheckEarlyFinish() {
+    if (compPhase !== "running" || !compEarlyVotes.host || !compEarlyVotes.guest) return;
+    clearTimeout(compEarlyPostTimer);
+    setPhase("ending");
+    showToast("Both artists agreed. Finishing the duel…");
+    haptic(30);
+    renderComp();
+    if (collabIsHost) compEarlyPostTimer = setTimeout(compHostPost, 900);
+    else {
+        clearTimeout(compGuestTimer);
+        compGuestTimer = setTimeout(() => { if (compPhase === "ending") compEnd("The host didn't finish posting"); }, 25000);
+    }
+}
 async function compHostPost() {
     if (compPhase !== "ending" || !collabIsHost) return;
     const input = $("author-input");
@@ -13696,6 +13820,7 @@ async function compHostPost() {
     const id = compId;
     try {
         if (getAllFlattenedStrokes(false).length === 0) {
+            __duelPosted = false;
             collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
             showToast("Nobody drew anything, so nothing was posted");
             return;
@@ -13707,6 +13832,7 @@ async function compHostPost() {
         await submitToWallCore();
         collabSend("comp-posted", { peerId: collabSelfKey, id, ok: true });
     } catch (e) {
+        __duelPosted = false;
         console.error("Competition auto-post failed.", e);
         collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
         showToast("Couldn't post the competition drawing");
@@ -13728,9 +13854,10 @@ function compRecvAbort(p) {
     compEnd("The host cancelled the competition");
 }
 function compEnd(msg) {
-    clearTimeout(compInviteTimer); clearInterval(compInvitePulse); clearTimeout(compGuestTimer);
+    clearTimeout(compInviteTimer); clearInterval(compInvitePulse); clearTimeout(compGuestTimer); clearTimeout(compEarlyPostTimer);
+    compEarlyVotes = { host: false, guest: false };
     showInviteModal(false);
-    compZone = null; compId = "";
+    compZone = null; compId = ""; compDurationMinutes = 10; compDurationMs = compDurationMinutes * 60 * 1000;
     const box = $("comp-count"); if (box) box.hidden = true;
     setPhase("idle");
     renderComp();
@@ -13760,10 +13887,10 @@ function renderComp() {
     const pane = $("pane-compete");
     if (!pane) return;
     const inRoom = !!collabChannel, host = !!collabIsHost, n = roomCount();
-    const hero = '<div class="cp-hero"><span class="cp-hero-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg></span><div><strong>Duel mode</strong><small>10 minutes \u00B7 split canvas \u00B7 random topic</small></div></div>';
+    const hero = '<div class="cp-hero"><span class="cp-hero-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg></span><div><strong>Duel mode</strong><small>' + compDurationMinutes + ' minutes \u00B7 split canvas \u00B7 random topic</small></div></div>';
     const rules = '<div class="cp-card"><div class="cp-label">Rules</div><ul class="cp-rules">' +
         '<li>Both artists draw the same random topic.</li>' +
-        '<li>5-second countdown, then 10 minutes on the clock.</li>' +
+        '<li>5-second countdown, then ' + compDurationMinutes + ' minutes on the clock.</li>' +
         '<li>Canvas is split in half: host on the left, guest on the right.</li>' +
         '<li>Brush, eraser and picker only (no fill, shapes, text, layers or tracing).</li>' +
         '<li>Finished canvas posts to the wall automatically when time runs out.</li></ul></div>';
@@ -13773,7 +13900,9 @@ function renderComp() {
             '<div class="cp-row"><button type="button" class="cp-btn primary" onclick="setDrawTab(\'team\')">Go to Team</button></div></div>';
     } else if (compPhase === "idle") {
         if (host) {
-            body = '<div class="cp-card"><div class="cp-label">Random topic</div><div class="cp-cat">' + esc(compPreCat) + '</div>' +
+            body = '<div class="cp-card"><div class="cp-label">Duel duration</div><div class="cp-row cp-duration-row">' +
+                COMP_DURATIONS.map(minutes => '<button type="button" class="cp-btn cp-duration-btn' + (minutes === compDurationMinutes ? ' active' : '') + '" onclick="compSetDuration(' + minutes + ')" aria-pressed="' + (minutes === compDurationMinutes) + '">' + minutes + ' min</button>').join('') +
+                '</div><div class="cp-label" style="margin-top:12px">Random topic</div><div class="cp-cat">' + esc(compPreCat) + '</div>' +
                 '<div class="cp-row"><button type="button" class="cp-btn" onclick="compReroll()">Reroll</button>' +
                 '<button type="button" class="cp-btn primary" onclick="compStartClick()"' + (n < 2 ? " disabled" : "") + '>Start duel</button></div>' +
                 '<p class="cp-note" style="margin-top:8px">' + (n < 2 ? "Waiting for your teammate to join the room\u2026" : "Both artists are here. Ready when you are.") + '</p></div>';
@@ -13786,7 +13915,7 @@ function renderComp() {
                 '<div class="cp-row" style="margin-top:10px"><button type="button" class="cp-btn danger" onclick="compCancelClick()">Cancel</button></div></div>';
         } else {
             body = '<div class="cp-card"><div class="cp-label">Duel invite</div><div class="cp-cat">' + esc(compCat) + '</div>' +
-                '<p class="cp-note">You draw on the right half for 10 minutes. Ready?</p>' +
+                '<p class="cp-note">You draw on the right half for ' + compDurationMinutes + ' minutes. Ready?</p>' +
                 '<div class="cp-row" style="margin-top:10px">' +
                 '<button type="button" class="cp-btn danger" onclick="compDeclineInvite()">Decline</button>' +
                 '<button type="button" class="cp-btn primary" onclick="compAcceptInvite()">Join Duel</button></div></div>';
@@ -13795,6 +13924,7 @@ function renderComp() {
         const phaseTxt = compPhase === "countdown" ? "Get ready\u2026" : compPhase === "running" ? "Competition in progress" : "Time's up. Posting to the wall\u2026";
         body = '<div class="cp-card"><div class="cp-label">' + phaseTxt + '</div><div class="cp-cat">' + esc(compCat) + '</div>' +
             '<p class="cp-note">You draw on the <b>' + (compZone === "L" ? "left" : "right") + "</b> half. The timer is at the top of the screen.</p>" +
+            (compPhase === "running" ? '<div class="cp-row" style="margin-top:10px"><button type="button" class="cp-btn primary" onclick="compFinishEarlyClick()"' + (compEarlyVotes[host ? "host" : "guest"] ? ' disabled' : '') + '>' + (compEarlyVotes[host ? "host" : "guest"] ? 'Waiting for others..' : 'Finish early') + '</button></div><p class="cp-note" style="margin-top:7px">' + (compEarlyVotes.host && compEarlyVotes.guest ? 'Both artists agreed. Finishing…' : compEarlyVotes.host || compEarlyVotes.guest ? 'One artist agreed. Waiting for the other artist.' : 'Both artists must agree before the duel can end early.') + '</p>' : '') +
             (host && compPhase !== "ending" ? '<div class="cp-row" style="margin-top:10px"><button type="button" class="cp-btn danger" onclick="compCancelClick()">Cancel duel</button></div>' : "") + '</div>';
     }
     pane.innerHTML = '<div class="cp-wrap">' + hero + body + rules + '</div>';
@@ -13802,6 +13932,7 @@ function renderComp() {
 window.compStartClick = compStartClick;
 window.compReroll = compReroll;
 window.compCancelClick = compCancelClick;
+window.compFinishEarlyClick = compFinishEarlyClick;
 
 /* ======================================================================
 6. HIDDEN FEATURE: MULTI-LAYER COPY & PASTE StrokesJSON (Ctrl+V + 5-Tap)
@@ -14510,6 +14641,10 @@ function extraHandlers(ch) {
     on("comp-go", compRecvGo);
     on("comp-abort", compRecvAbort);
     on("comp-posted", compRecvPosted);
+    on("comp-finish-vote", compRecvFinishVote);
+    on("chat-typing", __duelReceiveTyping);
+on("duel-reaction", __duelReceiveReaction);
+on("duel-review-ready", __duelReceiveReviewReady);
 }
 function hookChannel() {
     const sb = window.sbClient;
@@ -14571,6 +14706,16 @@ function tick() {
         const s = [!!collabChannel, !!collabIsHost, compPhase, compPreCat, compCat, compZone, roomCount() >= 2].join("|");
         if (s !== compSig) { compSig = s; renderComp(); paintZones(); }
     });
+    safe(() => {
+    const ready = canCompete();
+    const s = [!!collabChannel, !!collabIsHost, compPhase, compPreCat, compCat, compZone, ready].join("|");
+    if (s !== compSig) {
+        compSig = s;
+        compApply();
+        renderComp();
+        paintZones();
+    }
+});
 }
 
 /* ======================================================================
@@ -14589,6 +14734,819 @@ safe(bindTabletLaptopScroll);
 safe(buildDidYouKnowCard);
 safe(initNativeApkFeatures);
 setInterval(tick, 300);
+
+/* ======================================================================
+   DUEL / TEAM CHAT FEATURE EXTENSION
+   Typing presence, richer audio cues, round modifiers, reactions,
+   match recap/rematch, and a pre-post stroke replay.
+====================================================================== */
+var __duelTypingUntil = 0, __duelTypingTimer = 0, __duelLastTypingSent = 0;
+var __duelRemoteTyping = "", __duelRemoteTypingTimer = 0;
+var __duelLastCountdownCue = -1, __duelLastUrgentCue = -1;
+var __duelModifiers = { monochrome:false, noEraser:false, speedDraw:false, limitedPalette:false, oneBrush:false };
+var __duelMonoColor = "#0f172a";
+var __duelSummary = null, __duelPosted = false, __duelReplayBusy = false;
+var __duelPalette = ["#0f172a","#1d4ed8","#dc2626","#16a34a"];
+var __duelReactionNames = { "🔥":"Fire", "🤩":"Amazing!", "😂":"LOL", "😮":"Wow!", "👍":"Thumbs up" };
+
+function __duelSound(name) {
+    try { if (typeof window.playStudioSfx === "function") window.playStudioSfx(name); } catch (_) {}
+}
+function __duelModifierLabels(m) {
+    const labels = [];
+    if (m && m.monochrome) labels.push("Monochrome");
+    if (m && m.noEraser) labels.push("No Eraser");
+    if (m && m.speedDraw) labels.push("Speed Draw");
+    if (m && m.limitedPalette) labels.push("Limited Palette");
+    if (m && m.oneBrush) labels.push("One Brush");
+    return labels;
+}
+function __duelSyncDuration() {
+    compDurationMs = __duelModifiers.speedDraw
+        ? Math.round(compDurationMinutes * 60000 * 0.65)
+        : compDurationMinutes * 60000;
+}
+function __duelSetModifiers(next) {
+    __duelModifiers = Object.assign({ monochrome:false, noEraser:false, speedDraw:false, limitedPalette:false, oneBrush:false }, next || {});
+    __duelSyncDuration();
+}
+function __duelToggleModifier(key, checked) {
+    if (!collabIsHost || compPhase !== "idle" || !Object.prototype.hasOwnProperty.call(__duelModifiers, key)) return;
+    __duelModifiers[key] = !!checked;
+    __duelSyncDuration();
+    renderComp();
+}
+if (typeof compSetDuration === "function") {
+    const __oldSetDur = compSetDuration;
+    compSetDuration = window.compSetDuration = function (value) {
+        const res = __oldSetDur.apply(this, arguments);
+        __duelSyncDuration();
+        return res;
+    };
+}
+/* ---------- Typing Indicator ---------- */
+function __duelTypingUI() {
+    const list = document.getElementById("collab-chat-list");
+    if (!list) return;
+    let indicator = document.getElementById("collab-chat-typing");
+    if (!indicator) {
+        if (!document.getElementById("duel-typing-css")) {
+            const st = document.createElement("style");
+            st.id = "duel-typing-css";
+            st.textContent = `
+                #collab-chat-typing {
+                    align-self: flex-start;
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 6px;
+                    margin: 4px 0 2px;
+                    padding: 7px 12px;
+                    border-radius: 16px 16px 16px 4px;
+                    background: var(--surface-2, #f1f5f9);
+                    color: var(--muted, #64748b);
+                    font-size: 12px;
+                    font-weight: 600;
+                    max-width: 82%;
+                }
+                #collab-chat-typing[hidden] { display: none !important; }
+                #collab-chat-typing .dt-dots {
+                    display: inline-flex;
+                    gap: 3px;
+                    align-items: center;
+                }
+                #collab-chat-typing .dt-dots i {
+                    width: 4px;
+                    height: 4px;
+                    border-radius: 50%;
+                    background: currentColor;
+                    opacity: .4;
+                    animation: duelDotPulse 1.1s infinite ease-in-out;
+                }
+                #collab-chat-typing .dt-dots i:nth-child(2) { animation-delay: .18s; }
+                #collab-chat-typing .dt-dots i:nth-child(3) { animation-delay: .36s; }
+                @keyframes duelDotPulse {
+                    0%, 80%, 100% { opacity: .3; transform: translateY(0); }
+                    40% { opacity: 1; transform: translateY(-2px); }
+                }
+            `;
+            document.head.appendChild(st);
+        }
+        indicator = document.createElement("div");
+        indicator.id = "collab-chat-typing";
+        indicator.setAttribute("aria-live", "polite");
+        indicator.innerHTML = `<span class="dt-name"></span><span class="dt-dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
+        list.appendChild(indicator);
+    }
+    const nameEl = indicator.querySelector(".dt-name");
+    if (__duelRemoteTyping) {
+        if (nameEl) nameEl.textContent = __duelRemoteTyping + " is typing";
+        indicator.hidden = false;
+        list.appendChild(indicator);
+        list.scrollTop = list.scrollHeight;
+    } else {
+        indicator.hidden = true;
+    }
+}
+function __duelSendTyping(active) {
+    if (!collabChannel || collabChannel.state !== "joined") return;
+    const now = Date.now();
+    if (active && now - __duelLastTypingSent < 900) return;
+    __duelLastTypingSent = now;
+    collabSend("chat-typing", { peerId: collabSelfKey, name: collabArtistName(), typing: !!active, ts: now });
+}
+function __duelReceiveTyping(p) {
+    if (!p || p.peerId === collabSelfKey) return;
+    if (!p.typing) {
+        __duelRemoteTyping = "";
+        clearTimeout(__duelRemoteTypingTimer);
+        __duelTypingUI();
+        return;
+    }
+    __duelRemoteTyping = String(p.name || "Your teammate").slice(0,24);
+    __duelTypingUI();
+    clearTimeout(__duelRemoteTypingTimer);
+    __duelRemoteTypingTimer = setTimeout(() => { __duelRemoteTyping = ""; __duelTypingUI(); }, 2600);
+}
+/* ---------- Dock-Integrated Reactions ---------- */
+function __duelFloatReaction(emoji, label, name) {
+    let root = document.getElementById("duel-reaction-float");
+    if (!root) {
+        root = document.createElement("div");
+        root.id = "duel-reaction-float";
+        root.style.cssText = "position:fixed;z-index:1200;left:50%;top:18%;transform:translateX(-50%);pointer-events:none;display:flex;gap:10px;align-items:center;padding:9px 16px;border-radius:999px;background:rgba(15,23,42,.92);color:#fff;font:700 15px system-ui;box-shadow:0 8px 30px #0003;opacity:0;transition:opacity .15s";
+        document.body.appendChild(root);
+    }
+    root.textContent = emoji + "  " + (label || __duelReactionNames[emoji] || "Reaction") + (name ? " · " + name : "");
+    root.style.opacity = "1";
+    clearTimeout(root._hideTimer);
+    root._hideTimer = setTimeout(() => { root.style.opacity = "0"; }, 1500);
+}
+function __duelSetReactionTrayOpen(open) {
+    const tray = document.getElementById("duel-reaction-tray");
+    const btn = document.getElementById("duel-react-tool-btn");
+    if (!tray || !btn) return;
+    if (open) {
+        const r = btn.getBoundingClientRect();
+        tray.hidden = false;
+        tray.style.left = Math.max(8, Math.min(window.innerWidth - tray.offsetWidth - 8, r.left + r.width / 2 - tray.offsetWidth / 2)) + "px";
+        tray.style.top = Math.max(8, r.top - tray.offsetHeight - 8) + "px";
+        btn.classList.add("active");
+        btn.setAttribute("aria-expanded", "true");
+    } else {
+        tray.hidden = true;
+        btn.classList.remove("active");
+        btn.setAttribute("aria-expanded", "false");
+    }
+}
+function __duelSendReaction(emoji) {
+    if (!collabChannel || compPhase !== "running" || !__duelReactionNames[emoji]) return;
+    collabSend("duel-reaction", { peerId: collabSelfKey, name: collabArtistName(), emoji, label: __duelReactionNames[emoji], id: compId });
+    __duelFloatReaction(emoji, __duelReactionNames[emoji], "You");
+    haptic(8);
+    __duelSetReactionTrayOpen(false);
+}
+function __duelReceiveReaction(p) {
+    if (!p || p.peerId === collabSelfKey || p.id !== compId || !__duelReactionNames[p.emoji]) return;
+    __duelFloatReaction(p.emoji, __duelReactionNames[p.emoji], String(p.name || "Teammate").slice(0,24));
+    __duelSound("notify");
+}
+function __duelSyncDockSlots(active) {
+    const dock = document.querySelector(".tool-dock");
+    if (!dock) return;
+    const fillBtn = dock.querySelector('.tool-btn[data-tool="fill"]');
+    const eraserBtn = dock.querySelector('.tool-btn[data-tool="eraser"]');
+
+    if (!active) {
+        document.getElementById("duel-react-tool-btn")?.remove();
+        document.getElementById("duel-reaction-tray")?.remove();
+        if (fillBtn && fillBtn.dataset.duelHidden === "1") {
+            fillBtn.hidden = false;
+            delete fillBtn.dataset.duelHidden;
+        }
+        if (eraserBtn && eraserBtn.dataset.duelHidden === "1") {
+            eraserBtn.hidden = false;
+            delete eraserBtn.dataset.duelHidden;
+        }
+        return;
+    }
+
+    // Free up unavailable tool slots in the dock during a duel
+    if (fillBtn && !fillBtn.hidden) {
+        fillBtn.hidden = true;
+        fillBtn.dataset.duelHidden = "1";
+    }
+    if (__duelModifiers.noEraser && eraserBtn && !eraserBtn.hidden) {
+        eraserBtn.hidden = true;
+        eraserBtn.dataset.duelHidden = "1";
+    }
+
+    if (document.getElementById("duel-react-tool-btn")) return;
+
+    const reactBtn = document.createElement("button");
+    reactBtn.type = "button";
+    reactBtn.id = "duel-react-tool-btn";
+    reactBtn.className = "tool-btn";
+    reactBtn.title = "Send reaction";
+    reactBtn.setAttribute("aria-label", "Send reaction");
+    reactBtn.setAttribute("aria-expanded", "false");
+    reactBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg><span>React</span>';
+
+    // Place in the freed Fill slot (right before Eyedropper)
+    const pickerBtn = dock.querySelector('.tool-btn[data-tool="eyedropper"]');
+    if (pickerBtn) dock.insertBefore(reactBtn, pickerBtn);
+    else dock.appendChild(reactBtn);
+
+    const tray = document.createElement("div");
+    tray.id = "duel-reaction-tray";
+    tray.hidden = true;
+    tray.style.cssText = "position:fixed;z-index:1160;display:flex;align-items:center;gap:4px;padding:5px 8px;border-radius:999px;border:1px solid var(--line,#cbd5e1);background:var(--surface,#fff);box-shadow:0 10px 28px rgba(15,23,42,.18)";
+
+    Object.keys(__duelReactionNames).forEach(emoji => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = emoji;
+        b.title = __duelReactionNames[emoji];
+        b.style.cssText = "border:0;background:transparent;border-radius:999px;width:34px;height:34px;font-size:18px;display:grid;place-items:center;cursor:pointer";
+        b.addEventListener("click", (e) => {
+            e.stopPropagation();
+            __duelSendReaction(emoji);
+        });
+        tray.appendChild(b);
+    });
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "✕";
+    closeBtn.title = "Close reactions";
+    closeBtn.style.cssText = "border:0;background:var(--surface-2,#f1f5f9);color:var(--muted,#64748b);border-radius:999px;width:26px;height:26px;font-size:11px;font-weight:700;display:grid;place-items:center;cursor:pointer;margin-left:2px";
+    closeBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        __duelSetReactionTrayOpen(false);
+    });
+    tray.appendChild(closeBtn);
+    document.body.appendChild(tray);
+
+    reactBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        __duelSetReactionTrayOpen(tray.hidden);
+    });
+}
+function __duelBuildReactionBar() {
+    __duelSyncDockSlots(true);
+}
+/* ---------- Chat Hooks ---------- */
+function __duelInstallChatTyping() {
+    const input = document.getElementById("collab-chat-input");
+    if (!input || input.dataset.duelTypingBound) return;
+    input.dataset.duelTypingBound = "1";
+    input.addEventListener("input", () => {
+        if (!input.value.trim()) { clearTimeout(__duelTypingTimer); __duelSendTyping(false); return; }
+        __duelSendTyping(true);
+        clearTimeout(__duelTypingTimer);
+        __duelTypingTimer = setTimeout(() => __duelSendTyping(false), 1300);
+    });
+    input.addEventListener("blur", () => { clearTimeout(__duelTypingTimer); __duelSendTyping(false); });
+}
+if (typeof collabChatEnsureUI === "function") {
+    const __oldEnsureChat = collabChatEnsureUI;
+    collabChatEnsureUI = function () {
+        const ok = __oldEnsureChat.apply(this, arguments);
+        if (ok) __duelInstallChatTyping();
+        return ok;
+    };
+}
+if (typeof collabChatReceive === "function") {
+    const __oldReceiveChat = collabChatReceive;
+    collabChatReceive = function (payload) {
+        const before = collabChat.length;
+        const result = __oldReceiveChat.apply(this, arguments);
+        if (collabChat.length > before) __duelSound("notify");
+        return result;
+    };
+}
+if (typeof collabChatRender === "function") {
+    const __oldRenderChat = collabChatRender;
+    collabChatRender = function () {
+        const result = __oldRenderChat.apply(this, arguments);
+        __duelTypingUI();
+        return result;
+    };
+}
+if (typeof extraHandlers === "function") {
+    const __oldExtraHandlers = extraHandlers;
+    extraHandlers = function (ch) {
+        __oldExtraHandlers.apply(this, arguments);
+        if (!ch || ch.__duelExtrasBound) return;
+        ch.__duelExtrasBound = true;
+        const on = (event, fn) => ch.on("broadcast", { event }, ({payload}) => { try { fn(payload); } catch (e) { console.error(e); } });
+        on("chat-typing", __duelReceiveTyping);
+        on("duel-reaction", __duelReceiveReaction);
+        on("comp-replay", p => {
+            if (!collabIsHost && p && p.id === compId && compPhase === "ending") {
+                __duelPlayArtworkReplay().catch(e => console.warn("Guest replay preview skipped", e));
+            }
+        });
+        on("duel-rematch-request", p => {
+            if (collabIsHost && compPhase === "idle" && p && p.peerId !== collabSelfKey) {
+                __duelSummary = null;
+                compStartClick();
+            }
+        });
+    };
+}
+window.duelToggleModifier = __duelToggleModifier;
+window.duelSendReaction = __duelSendReaction;
+/* ---------- Round Modifiers UI & Sync ---------- */
+if (typeof renderComp === "function") {
+    const __oldRenderComp = renderComp;
+    renderComp = function () {
+        __oldRenderComp.apply(this, arguments);
+        const pane = document.getElementById("pane-compete");
+        if (!pane || compPhase !== "idle" || !collabIsHost) return;
+        const card = pane.querySelector(".cp-duration-row")?.closest(".cp-card");
+        if (!card || card.querySelector(".duel-modifiers")) return;
+        const section = document.createElement("div");
+        section.className = "duel-modifiers";
+        section.style.cssText = "margin-top:12px;border-top:1px solid var(--line,#e2e8f0);padding-top:10px";
+        const heading = document.createElement("div");
+        heading.className = "cp-label"; heading.textContent = "Optional round modifiers";
+        section.appendChild(heading);
+        const opts = [
+            ["monochrome","Monochrome","One color only"],
+            ["noEraser","No Eraser","Drawing only; eraser disabled"],
+            ["speedDraw","Speed Draw","35% shorter time limit"],
+            ["limitedPalette","Limited Palette","Four preset colors only"],
+            ["oneBrush","One Brush","Pen brush only"]
+        ];
+        opts.forEach(([key,title,desc]) => {
+            const label = document.createElement("label");
+            label.style.cssText = "display:flex;align-items:center;gap:8px;padding:6px 0;font-size:12px";
+            const input = document.createElement("input");
+            input.type = "checkbox"; input.checked = !!__duelModifiers[key];
+            input.addEventListener("change", () => __duelToggleModifier(key, input.checked));
+            const copy = document.createElement("span");
+            copy.innerHTML = "<b>" + title + "</b> <small style='display:block;color:var(--muted,#64748b)'>" + desc + "</small>";
+            label.append(input,copy); section.appendChild(label);
+        });
+        card.appendChild(section);
+    };
+}
+if (typeof beginInviteAsHost === "function") {
+    const __oldBeginInvite = beginInviteAsHost;
+    beginInviteAsHost = function (cat) {
+        __oldBeginInvite.apply(this, arguments);
+        if (compPhase === "invited") collabSend("comp-modifiers", { peerId:collabSelfKey, id:compId, modifiers:__duelModifiers });
+    };
+}
+if (typeof compRecvInvite === "function") {
+    const __oldRecvInvite = compRecvInvite;
+    compRecvInvite = function (p) {
+        if (p && p.modifiers) __duelSetModifiers(p.modifiers);
+        return __oldRecvInvite.apply(this, arguments);
+    };
+}
+if (typeof compRecvGo === "function") {
+    const __oldRecvGo = compRecvGo;
+    compRecvGo = function (p) {
+        if (p && p.modifiers) __duelSetModifiers(p.modifiers);
+        return __oldRecvGo.apply(this, arguments);
+    };
+}
+if (typeof compRecvAccept === "function") {
+    const __oldRecvAccept = compRecvAccept;
+    compRecvAccept = function (p) {
+        const result = __oldRecvAccept.apply(this, arguments);
+        if (compPhase === "countdown" || compPhase === "running") {
+            collabSend("comp-modifiers", { peerId:collabSelfKey, id:compId, modifiers:__duelModifiers });
+        }
+        return result;
+    };
+}
+if (typeof extraHandlers === "function") {
+    const __prevExtraHandlers = extraHandlers;
+    extraHandlers = function (ch) {
+        __prevExtraHandlers.apply(this, arguments);
+        if (!ch || ch.__duelModifierBound) return;
+        ch.__duelModifierBound = true;
+        ch.on("broadcast", {event:"comp-modifiers"}, ({payload}) => {
+            if (!payload || payload.peerId === collabSelfKey || payload.id !== compId) return;
+            __duelSetModifiers(payload.modifiers);
+            if (compPhase === "invited") renderComp();
+        });
+    };
+}
+const __originalCollabSend = collabSend;
+collabSend = function (event, payload) {
+    if (event === "comp-go" && payload) payload.modifiers = Object.assign({}, __duelModifiers);
+    if (event === "comp-invite" && payload) payload.modifiers = Object.assign({}, __duelModifiers);
+    return __originalCollabSend.apply(this, arguments);
+};
+
+/* ---------- Modifier Enforcement & Countdown Cues ---------- */
+if (typeof setTool === "function") {
+    const __oldSetTool = setTool;
+    setTool = window.setTool = function (tool) {
+        if (compPhase === "running" && __duelModifiers.noEraser && tool === "eraser") {
+            showToast("No Eraser is active for this round"); return;
+        }
+        return __oldSetTool.apply(this, arguments);
+    };
+}
+if (typeof setBrushKind === "function") {
+    const __oldSetBrushKind = setBrushKind;
+    setBrushKind = window.setBrushKind = function (kind) {
+        if (compPhase === "running" && __duelModifiers.oneBrush && kind !== "pen") {
+            showToast("One Brush is active: Pen only"); return;
+        }
+        return __oldSetBrushKind.apply(this, arguments);
+    };
+}
+if (typeof selectColor === "function") {
+    const __oldSelectColor = selectColor;
+    selectColor = window.selectColor = function (color) {
+        if (compPhase === "running" && __duelModifiers.monochrome && String(color).toLowerCase() !== String(__duelMonoColor).toLowerCase()) {
+            showToast("Monochrome is active: one color only"); return;
+        }
+        if (compPhase === "running" && __duelModifiers.limitedPalette && !__duelPalette.includes(String(color).toLowerCase())) {
+            showToast("Limited Palette is active: choose one of the four round colors"); return;
+        }
+        return __oldSelectColor.apply(this, arguments);
+    };
+}
+function __duelApplyStartRules() {
+    __duelMonoColor = (typeof currentColor === "string" ? currentColor : "#0f172a");
+    if (__duelModifiers.monochrome) selectColor(__duelMonoColor, true);
+    else if (__duelModifiers.limitedPalette && !__duelPalette.includes(String(currentColor).toLowerCase())) selectColor(__duelPalette[0], true);
+    if (__duelModifiers.oneBrush) setBrushKind("pen");
+    __duelSyncDuration();
+}
+if (typeof compBeginLocal === "function") {
+    const __oldBeginLocal = compBeginLocal;
+    compBeginLocal = function () {
+        __duelApplyStartRules();
+        __duelLastCountdownCue = -1; __duelLastUrgentCue = -1;
+        const result = __oldBeginLocal.apply(this, arguments);
+        __duelBuildReactionBar();
+        return result;
+    };
+}
+if (typeof compCountdown === "function") {
+    const __oldCountdown = compCountdown;
+    compCountdown = async function (runId) {
+        __duelLastCountdownCue = -1;
+        return __oldCountdown.apply(this, arguments);
+    };
+    const __countNum = document.querySelector("#comp-count .cc2-num");
+    if (__countNum && !__countNum.dataset.duelSoundBound) {
+        __countNum.dataset.duelSoundBound = "1";
+        const observer = new MutationObserver(() => {
+            const n = Number(__countNum.textContent);
+            if (Number.isInteger(n) && n >= 1 && n <= 5 && n !== __duelLastCountdownCue) {
+                __duelLastCountdownCue = n; __duelSound("click");
+            } else if (__countNum.textContent === "GO!") __duelSound("start");
+        });
+        observer.observe(__countNum, {childList:true,characterData:true,subtree:true});
+    }
+}
+if (typeof hudPaint === "function") {
+    const __oldHudPaint = hudPaint;
+    hudPaint = function () {
+        const result = __oldHudPaint.apply(this, arguments);
+        if (compPhase === "running") {
+            const sec = Math.max(0, Math.ceil((compEndAt - Date.now()) / 1000));
+            if ([10,5,3,2,1].includes(sec) && sec !== __duelLastUrgentCue) {
+                __duelLastUrgentCue = sec;
+                __duelSound(sec <= 3 ? "finish" : "notify");
+            }
+        }
+        return result;
+    };
+}
+
+/* ---------- Stroke Replay, Moment Review & Complete Canvas Wipe After Duel ---------- */
+var __duelReviewVotes = { host: false, guest: false };
+var __duelReviewPosting = false;
+
+async function __duelPlayArtworkReplay(onProgress) {
+    if (__duelReplayBusy) return;
+    const layer = Array.isArray(layers) && layers.find(l => l && l.id === collabSharedLayerId && l.type === "draw");
+    if (!layer || !Array.isArray(layer.strokes) || !layer.strokes.length) return;
+    __duelReplayBusy = true;
+    const saved = layer.strokes.slice();
+    try {
+        layer.strokes = [];
+        redrawStudio();
+        for (let i = 0; i < saved.length; i++) {
+            if (compPhase !== "ending") break;
+            layer.strokes.push(saved[i]);
+            redrawStudio();
+            if (typeof onProgress === "function") onProgress(i + 1, saved.length);
+            await new Promise(resolve => setTimeout(resolve, Math.max(22, Math.min(85, 1800 / saved.length))));
+        }
+    } finally {
+        layer.strokes = saved;
+        redrawStudio();
+        if (typeof onProgress === "function") onProgress(saved.length, saved.length);
+        __duelReplayBusy = false;
+    }
+}
+
+function __duelCloseReviewOverlay() {
+    document.getElementById("duel-review-overlay")?.remove();
+}
+
+function __duelUpdateReviewUI() {
+    const overlay = document.getElementById("duel-review-overlay");
+    if (!overlay) return;
+    const role = collabIsHost ? "host" : "guest";
+    const myReady = !!__duelReviewVotes[role];
+    const otherReady = !!__duelReviewVotes[collabIsHost ? "guest" : "host"];
+
+    const statusEl = overlay.querySelector(".dr-status");
+    const nextBtn = overlay.querySelector(".dr-next-btn");
+    const replayBtn = overlay.querySelector(".dr-replay-btn");
+
+    if (replayBtn) replayBtn.disabled = __duelReplayBusy;
+
+    if (nextBtn) {
+        if (__duelReviewPosting || (myReady && otherReady)) {
+            nextBtn.disabled = true;
+            nextBtn.textContent = "Posting to wall…";
+        } else if (myReady) {
+            nextBtn.disabled = true;
+            nextBtn.textContent = "Waiting for teammate…";
+        } else {
+            nextBtn.disabled = false;
+            nextBtn.textContent = "Continue & Post";
+        }
+    }
+
+    if (statusEl) {
+        if (__duelReviewPosting || (myReady && otherReady)) {
+            statusEl.textContent = "Both artists ready! Posting artwork to the wall…";
+        } else if (myReady) {
+            statusEl.textContent = "You're ready. Waiting for your teammate to finish admiring…";
+        } else if (otherReady) {
+            statusEl.textContent = "Your teammate is ready to proceed!";
+        } else {
+            statusEl.textContent = "Take a moment to admire your collab or replay the strokes.";
+        }
+    }
+}
+
+function __duelShowReviewOverlay() {
+    __duelCloseReviewOverlay();
+    const layer = Array.isArray(layers) && layers.find(l => l && l.id === collabSharedLayerId && l.type === "draw");
+    const totalStrokes = layer && Array.isArray(layer.strokes) ? layer.strokes.length : 0;
+    const nm = typeof compNames === "function" ? compNames() : { L: "Host", R: "Guest" };
+
+    const overlay = document.createElement("div");
+    overlay.id = "duel-review-overlay";
+    overlay.style.cssText = "position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 14px);transform:translateX(-50%);z-index:1300;width:min(400px,calc(100vw - 24px));pointer-events:auto";
+
+    const card = document.createElement("div");
+    card.style.cssText = "padding:16px 18px;border-radius:16px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid var(--line,#e2e8f0);box-shadow:0 16px 42px rgba(15,23,42,.24);display:flex;flex-direction:column;gap:10px";
+
+    const safeCat = String(compCat || "Duel").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const safeArtists = String(nm.L + " × " + nm.R).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+    card.innerHTML =
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">` +
+            `<div>` +
+                `<div style="font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--accent,#1d4ed8)">Time's Up · Duel Moment</div>` +
+                `<div style="font-size:16px;font-weight:800;line-height:1.25;margin-top:2px">${safeCat}</div>` +
+                `<div style="font-size:11.5px;font-weight:600;color:var(--muted,#64748b);margin-top:1px">${safeArtists}</div>` +
+            `</div>` +
+            `<span class="dr-count" style="font-size:11px;font-weight:700;padding:4px 9px;border-radius:10px;background:var(--surface-2,#f1f5f9);color:var(--muted,#64748b);white-space:nowrap">${totalStrokes} strokes</span>` +
+        `</div>` +
+        `<div class="dr-progress" style="height:6px;border-radius:99px;background:var(--surface-2,#e2e8f0);overflow:hidden"><i style="display:block;width:100%;height:100%;background:var(--accent,#1d4ed8);transition:width .12s"></i></div>` +
+        `<p class="dr-status" style="margin:0;font-size:12px;font-weight:600;color:var(--muted,#64748b);line-height:1.4"></p>` +
+        `<div class="cp-row" style="margin-top:2px">` +
+            `<button type="button" class="cp-btn dr-replay-btn">↺ Replay strokes</button>` +
+            `<button type="button" class="cp-btn primary dr-next-btn">Continue &amp; Post</button>` +
+        `</div>`;
+
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    const bar = card.querySelector(".dr-progress i");
+    const countEl = card.querySelector(".dr-count");
+    const replayBtn = card.querySelector(".dr-replay-btn");
+    const nextBtn = card.querySelector(".dr-next-btn");
+
+    const runReplay = () => {
+        if (__duelReplayBusy || totalStrokes === 0) return;
+        if (bar) bar.style.width = "0%";
+        if (countEl) countEl.textContent = "0 / " + totalStrokes;
+        __duelUpdateReviewUI();
+        __duelPlayArtworkReplay((cur, tot) => {
+            if (bar) bar.style.width = (cur / Math.max(1, tot) * 100) + "%";
+            if (countEl) countEl.textContent = cur === tot ? (tot + " strokes") : (cur + " / " + tot);
+        }).finally(() => __duelUpdateReviewUI());
+    };
+
+    if (totalStrokes === 0 && replayBtn) replayBtn.hidden = true;
+    replayBtn.addEventListener("click", runReplay);
+
+    nextBtn.addEventListener("click", () => {
+        if (compPhase !== "ending") return;
+        const role = collabIsHost ? "host" : "guest";
+        if (__duelReviewVotes[role]) return;
+        __duelReviewVotes[role] = true;
+        haptic(10);
+        if (collabChannel) collabSend("duel-review-ready", { peerId: collabSelfKey, id: compId });
+        __duelUpdateReviewUI();
+        __duelCheckBothReadyToPost();
+    });
+
+    __duelUpdateReviewUI();
+    // Auto-play the replay once when the moment opens so both artists see the build-up
+    if (totalStrokes > 0) runReplay();
+}
+
+function __duelReceiveReviewReady(p) {
+    if (!collabChannel || !p || p.peerId === collabSelfKey || p.id !== compId || compPhase !== "ending") return;
+    __duelReviewVotes[collabIsHost ? "guest" : "host"] = true;
+    __duelSound("notify");
+    __duelUpdateReviewUI();
+    __duelCheckBothReadyToPost();
+}
+
+function __duelCheckBothReadyToPost() {
+    if (compPhase !== "ending" || !__duelReviewVotes.host || !__duelReviewVotes.guest) return;
+    if (__duelReviewPosting) return;
+    __duelReviewPosting = true;
+    __duelUpdateReviewUI();
+
+    if (collabIsHost) {
+        setTimeout(() => { __duelExecuteHostPost(); }, 450);
+    } else {
+        clearTimeout(compGuestTimer);
+        compGuestTimer = setTimeout(() => {
+            if (compPhase === "ending") compEnd("The host didn't finish posting");
+        }, 25000);
+    }
+}
+
+async function __duelExecuteHostPost() {
+    if (compPhase !== "ending" || !collabIsHost) return;
+    // Wait briefly if a local replay is still mid-animation so full strokes get exported
+    let guard = 0;
+    while (__duelReplayBusy && guard++ < 40) {
+        await new Promise(r => setTimeout(r, 100));
+    }
+    const input = document.getElementById("author-input");
+    const prev = input ? input.value : "";
+    const id = compId;
+    try {
+        const hasStrokes = typeof getAllFlattenedStrokes === "function" && getAllFlattenedStrokes(false).length > 0;
+        if (!hasStrokes) {
+            __duelPosted = false;
+            collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+            showToast("Nobody drew anything, so nothing was posted");
+            return;
+        }
+        const nm = compNames();
+        if (input) input.value = (nm.L + " × " + nm.R).slice(0, 60);
+        const anon = document.getElementById("post-anonymous");
+        if (anon) anon.checked = false;
+        compPosting = true;
+        await submitToWallCore();
+        __duelPosted = true;
+        collabSend("comp-posted", { peerId: collabSelfKey, id, ok: true });
+    } catch (e) {
+        __duelPosted = false;
+        console.error("Competition auto-post failed.", e);
+        collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+        showToast("Couldn't post the competition drawing");
+    } finally {
+        compPosting = false;
+        if (input) input.value = prev;
+        compEnd();
+    }
+}
+
+function __duelEnterMomentReview() {
+    __duelReviewVotes = { host: false, guest: false };
+    __duelReviewPosting = false;
+    clearTimeout(compGuestTimer);
+    clearTimeout(compEarlyPostTimer);
+    // Reset zoom/pan so the full split artwork is centered and unobstructed to admire
+    studioScale = 1; studioPanX = 0; studioPanY = 0; studioRotation = 0; studioFlipX = false;
+    if (typeof applyStudioTransform === "function") applyStudioTransform();
+    __duelShowReviewOverlay();
+}
+
+/* Override finish & post triggers so both enter Moment Review first */
+compFinish = function () {
+    if (compPhase !== "running") return;
+    setPhase("ending");
+    showToast("Time's up! Take a moment to admire your artwork.");
+    haptic(40);
+    renderComp();
+    __duelEnterMomentReview();
+};
+
+compCheckEarlyFinish = function () {
+    if (compPhase !== "running" || !compEarlyVotes.host || !compEarlyVotes.guest) return;
+    clearTimeout(compEarlyPostTimer);
+    setPhase("ending");
+    showToast("Both artists agreed! Take a moment to review your artwork.");
+    haptic(30);
+    renderComp();
+    __duelEnterMomentReview();
+};
+
+compHostPost = async function () {
+    // Redirect any direct call into the mutual-consent moment flow
+    if (compPhase === "ending" && collabIsHost && __duelReviewVotes.host && __duelReviewVotes.guest) {
+        return __duelExecuteHostPost();
+    }
+};
+
+function __duelWipeCanvasCompletely() {
+    try {
+        if (typeof layers !== "undefined" && Array.isArray(layers)) {
+            layers.forEach(l => {
+                if (!l) return;
+                if (Array.isArray(l.strokes)) l.strokes = [];
+                if (Array.isArray(l.redoStack)) l.redoStack = [];
+            });
+        }
+        if (typeof collabSeenStrokeIds !== "undefined" && collabSeenStrokeIds && typeof collabSeenStrokeIds.clear === "function") {
+            collabSeenStrokeIds.clear();
+        }
+        if (typeof setPaper === "function") setPaper("#ffffff", true);
+        studioScale = 1; studioPanX = 0; studioPanY = 0; studioRotation = 0; studioFlipX = false;
+        if (typeof applyStudioTransform === "function") applyStudioTransform();
+        if (typeof redrawStudio === "function") redrawStudio();
+        if (typeof updateHistoryUI === "function") updateHistoryUI();
+        if (typeof renderLayersPanel === "function") renderLayersPanel();
+        if (typeof refreshSizeUI === "function") refreshSizeUI();
+        if (typeof scheduleDraftSave === "function") scheduleDraftSave();
+    } catch (e) {
+        console.error("Post-duel canvas wipe failed:", e);
+    }
+}
+
+if (typeof compRecvPosted === "function") {
+    const __recvPostSummary = compRecvPosted;
+    compRecvPosted = function (p) {
+        __duelPosted = !!(p && p.ok);
+        return __recvPostSummary.apply(this, arguments);
+    };
+}
+if (typeof compEnd === "function") {
+    const __oldCompEnd = compEnd;
+    compEnd = function (message) {
+        const wasDuel = compPhase !== "idle";
+        const completed = compPhase === "ending";
+        if (completed) {
+            __duelSummary = {
+                topic: compCat,
+                duration: Math.round((compDurationMs / 60000) * 10) / 10,
+                modifiers: __duelModifierLabels(__duelModifiers),
+                posted: !!__duelPosted,
+                endedAt: Date.now()
+            };
+        }
+        __duelCloseReviewOverlay();
+        __duelReviewVotes = { host: false, guest: false };
+        __duelReviewPosting = false;
+        __duelSyncDockSlots(false);
+        const result = __oldCompEnd.apply(this, arguments);
+        if (wasDuel) __duelWipeCanvasCompletely();
+        __duelRemoteTyping = ""; __duelTypingUI();
+        __duelSetModifiers({});
+        __duelPosted = false;
+        return result;
+    };
+}
+if (typeof renderComp === "function") {
+    const __summaryRender = renderComp;
+    renderComp = function () {
+        __summaryRender.apply(this, arguments);
+        const pane = document.getElementById("pane-compete");
+        if (!pane || compPhase !== "idle" || !__duelSummary || pane.querySelector(".duel-summary")) return;
+        const box = document.createElement("div");
+        box.className = "cp-card duel-summary";
+        box.style.cssText = "margin-top:10px;border:1px solid var(--line,#e2e8f0)";
+        const mods = __duelSummary.modifiers.length ? __duelSummary.modifiers.join(" · ") : "No modifiers";
+        box.innerHTML = "<div class='cp-label'>Match summary</div><div class='cp-cat'>" +
+            String(__duelSummary.topic || "Duel").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])) +
+            "</div><p class='cp-note'>" + __duelSummary.duration + " min · " + mods + " · " + (__duelSummary.posted ? "Artwork posted" : "Match ended") +
+            "</p><div class='cp-row'><button type='button' class='cp-btn primary duel-rematch'>Rematch</button></div>";
+        box.querySelector("button").addEventListener("click", () => {
+            __duelSummary = null;
+            if (collabIsHost) compStartClick();
+            else { collabSend("duel-rematch-request", { peerId: collabSelfKey }); showToast("Rematch request sent to the host"); }
+        });
+        pane.appendChild(box);
+    };
+}
+
+
+
 })();
 /* ARTCHER_PATCH_V5_END */
 
@@ -14707,6 +15665,206 @@ function consumeNative() {
 }
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden) consumeNative(); });
+
+
+/* ---------- APP-WIDE SOUND EFFECTS ----------
+   Lightweight synthesized UI sounds; no external audio files or libraries. */
+(function initAppSoundEffects() {
+    const SFX_KEY = "archerstudio_sfx_enabled_v1";
+    let enabled = true;
+    try { enabled = localStorage.getItem(SFX_KEY) !== "0"; } catch (_) {}
+    let audioCtx = null;
+    let lastUiSoundAt = 0;
+
+    function getAudio() {
+        if (!enabled) return null;
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        try {
+            if (!audioCtx) audioCtx = new Ctx();
+            if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+            return audioCtx;
+        } catch (_) { return null; }
+    }
+
+    function note(freq, start, duration, volume, wave) {
+        const ctx = getAudio();
+        if (!ctx) return;
+        try {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            const t = ctx.currentTime + (start || 0);
+            osc.type = wave || "sine";
+            osc.frequency.setValueAtTime(freq, t);
+            gain.gain.setValueAtTime(0.0001, t);
+            gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, volume || 0.035), t + 0.012);
+            gain.gain.exponentialRampToValueAtTime(0.0001, t + (duration || 0.11));
+            osc.connect(gain); gain.connect(ctx.destination);
+            osc.start(t); osc.stop(t + (duration || 0.11) + 0.025);
+        } catch (_) {}
+    }
+
+    const patterns = {
+        click:   [[620, 0, .055, .018, "sine"]],
+        tool:    [[520, 0, .07, .025, "triangle"], [760, .045, .075, .018, "sine"]],
+        draw:    [[420, 0, .045, .012, "triangle"]],
+        undo:    [[520, 0, .08, .025, "sine"], [360, .055, .09, .018, "sine"]],
+        redo:    [[360, 0, .08, .02, "sine"], [560, .055, .09, .025, "sine"]],
+        success: [[523, 0, .11, .035, "sine"], [659, .09, .12, .032, "sine"], [784, .19, .16, .03, "sine"]],
+        error:   [[240, 0, .13, .03, "triangle"], [185, .10, .16, .025, "triangle"]],
+        notify:  [[660, 0, .09, .025, "sine"], [880, .10, .12, .022, "sine"]],
+        post:    [[440, 0, .08, .025, "triangle"], [660, .08, .10, .03, "triangle"], [880, .17, .17, .03, "sine"]],
+        start:   [[392, 0, .10, .025, "sine"], [523, .10, .10, .03, "sine"], [659, .20, .18, .035, "sine"]],
+        finish:  [[784, 0, .13, .03, "sine"], [587, .13, .13, .028, "sine"], [523, .26, .20, .03, "sine"]],
+        toggle:  [[700, 0, .08, .025, "sine"]]
+    };
+
+    function playSfx(name) {
+        if (!enabled) return;
+        const seq = patterns[name] || patterns.click;
+        seq.forEach(n => note(n[0], n[1], n[2], n[3], n[4]));
+    }
+    window.playStudioSfx = playSfx;
+    function syncOptionsToggle() {
+        const checkbox = document.getElementById("opt-sfx");
+        if (checkbox) checkbox.checked = enabled;
+    }
+    window.setStudioSfxEnabled = function (value) {
+        enabled = !!value;
+        try { localStorage.setItem(SFX_KEY, enabled ? "1" : "0"); } catch (_) {}
+        syncOptionsToggle();
+        if (enabled) playSfx("toggle");
+    };
+    window.applySoundToggle = function () {
+        const checkbox = document.getElementById("opt-sfx");
+        window.setStudioSfxEnabled(!!(checkbox && checkbox.checked));
+    };
+
+    // Put the sound preference directly inside the existing Options card,
+    // immediately after Haptic feedback. No floating overlay/button is used.
+    function mountOptionsToggle() {
+        if (document.getElementById("opt-sfx")) { syncOptionsToggle(); return; }
+        const haptic = document.getElementById("opt-haptic");
+        const card = haptic && haptic.closest(".card");
+        if (!card) return;
+        const row = document.createElement("label");
+        row.className = "list-row";
+        row.innerHTML = '<span>Sound effects<small>Interface, drawing &amp; activity sounds</small></span><span class="switch"><input type="checkbox" id="opt-sfx" onchange="applySoundToggle()"></span>';
+        const hapticRow = haptic.closest(".list-row") || haptic.parentElement;
+        if (hapticRow && hapticRow.parentElement === card) hapticRow.insertAdjacentElement("afterend", row);
+        else card.appendChild(row);
+        syncOptionsToggle();
+    }
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mountOptionsToggle, { once: true });
+    else mountOptionsToggle();
+    // Settings may be rendered inside a modal only when opened.
+    const optionsObserver = new MutationObserver(mountOptionsToggle);
+    if (document.body) optionsObserver.observe(document.body, { childList: true, subtree: true });
+
+    // A single delegated listener covers the entire app, including dynamically-created controls.
+    document.addEventListener("click", event => {
+        const target = event.target && event.target.closest && event.target.closest("button,[role='button'],.tool-btn,.shape-btn,.sheet-tab,.nav-item,a[ href ]");
+        if (!target || target.disabled || target.getAttribute("aria-disabled") === "true") return;
+        const now = Date.now();
+        if (now - lastUiSoundAt < 45) return;
+        lastUiSoundAt = now;
+        const text = ((target.getAttribute("aria-label") || target.title || target.innerText || target.textContent || "") + " " + (target.id || "") + " " + (target.className || "")).toLowerCase();
+        if (/undo/.test(text)) playSfx("undo");
+        else if (/redo/.test(text)) playSfx("redo");
+        else if (/tool-btn|shape-btn|brush|eraser|fill|eyedropper|hand|pen/.test(text)) playSfx("tool");
+        else if (/post|publish|submit/.test(text)) playSfx("post");
+        else if (/finish|end duel|end competition/.test(text)) playSfx("finish");
+        else if (/start|accept|join|invite|connect/.test(text)) playSfx("start");
+        else if (/delete|remove|leave|cancel|close/.test(text)) playSfx("click");
+        else playSfx("click");
+    }, true);
+
+    // Drawing produces one soft cue per completed gesture, not a sound on every pointer move.
+    const drawCanvas = document.getElementById("draw-canvas");
+    if (drawCanvas) {
+        let drawingGesture = false;
+        drawCanvas.addEventListener("pointerdown", e => {
+            if (e.button !== undefined && e.button !== 0) return;
+            drawingGesture = true;
+        }, { passive: true });
+        const finishGesture = () => {
+            if (!drawingGesture) return;
+            drawingGesture = false;
+            playSfx("draw");
+        };
+        drawCanvas.addEventListener("pointerup", finishGesture, { passive: true });
+        drawCanvas.addEventListener("pointercancel", finishGesture, { passive: true });
+        window.addEventListener("blur", finishGesture);
+    }
+
+    // Toasts provide app-wide feedback for success, errors, incoming activity and status changes.
+    if (typeof showToast === "function") {
+        const originalToast = showToast;
+        window.showToast = showToast = function (message) {
+            const msg = String(message || "").toLowerCase();
+            if (/couldn't|could not|failed|error|invalid|already|not available|unable|denied|expired/.test(msg)) playSfx("error");
+            else if (/posted|saved|copied|created|deleted|removed|welcome|connected|accepted|agreed|success|complete|renamed/.test(msg)) playSfx(/posted/.test(msg) ? "post" : "success");
+            else if (/invite|joined|teammate|artist|notification|new message|received/.test(msg)) playSfx("notify");
+            return originalToast.apply(this, arguments);
+        };
+    }
+
+    // Sound cues for history actions and competition transitions.
+    if (typeof undoStroke === "function") {
+        const originalUndo = undoStroke;
+        window.undoStroke = undoStroke = function () {
+            const before = typeof strokes !== "undefined" ? strokes.length : 0;
+            const result = originalUndo.apply(this, arguments);
+            if (typeof strokes !== "undefined" && strokes.length < before) playSfx("undo");
+            return result;
+        };
+    }
+    if (typeof redoStroke === "function") {
+        const originalRedo = redoStroke;
+        window.redoStroke = redoStroke = function () {
+            const before = typeof strokes !== "undefined" ? strokes.length : 0;
+            const result = originalRedo.apply(this, arguments);
+            if (typeof strokes !== "undefined" && strokes.length > before) playSfx("redo");
+            return result;
+        };
+    }
+    if (typeof setPhase === "function") {
+        const originalSetPhase = setPhase;
+        window.setPhase = setPhase = function (phase) {
+            const previous = typeof compPhase !== "undefined" ? compPhase : "idle";
+            const result = originalSetPhase.apply(this, arguments);
+            if (phase === "running" && previous !== "running") playSfx("start");
+            else if (phase === "ending" && previous !== "ending") playSfx("finish");
+            return result;
+        };
+    }
+
+    // Observe the shared toast element so feedback from every module gets the right cue.
+    function watchToast() {
+        const toastNode = document.getElementById("toast");
+        if (!toastNode || toastNode.__studioSfxObserved) return;
+        toastNode.__studioSfxObserved = true;
+        let previous = "";
+        const observer = new MutationObserver(() => {
+            if (!toastNode.classList.contains("show")) return;
+            const msg = (toastNode.textContent || "").trim().toLowerCase();
+            if (!msg || msg === previous) return;
+            previous = msg;
+            if (/couldn't|could not|failed|error|invalid|unable|denied|expired/.test(msg)) playSfx("error");
+            else if (/posted|saved|copied|created|deleted|removed|welcome|connected|accepted|agreed|success|complete|renamed/.test(msg)) playSfx(/posted/.test(msg) ? "post" : "success");
+            else if (/invite|joined|teammate|artist|notification|new message|received/.test(msg)) playSfx("notify");
+        });
+        observer.observe(toastNode, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"] });
+    }
+    watchToast();
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchToast, { once: true });
+
+    // First interaction unlocks audio on browsers that require a user gesture.
+    const unlock = () => { getAudio(); document.removeEventListener("pointerdown", unlock, true); document.removeEventListener("keydown", unlock, true); };
+    document.addEventListener("pointerdown", unlock, true);
+    document.addEventListener("keydown", unlock, true);
+})();
+
 
 /* startup: pending link from the Android widget first, then the page URL */
 consumeNative();
