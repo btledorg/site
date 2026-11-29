@@ -10992,25 +10992,68 @@ const APK_DOWNLOAD_URL = "download/ARTcher-v1.11.apk";
                                                                     ";S.browser_fallback_url=" + encodeURIComponent(fb.href) + ";end";
                                                                 }
                                                                 
-                                                                function showAppBar() {
-                                                                    try { if (sessionStorage.getItem(SS_BAR)) return; } catch (e) {}
-                                                                    var bar = mk("div", "app-open-bar"); bar.setAttribute("role", "region");
-                                                                    bar.setAttribute("aria-label", "Open in app");
-                                                                    var t = mk("div", "aob-text");
-                                                                    t.append(mk("strong", "", "Open in the ARTcher app"), mk("small", "", "Faster canvas, fullscreen and offline"));
-                                                                    var go = mk("button", "btn btn-accent btn-sm", "Open"); go.type = "button";
-                                                                    go.onclick = function () { location.href = intentUrl(); };       // a tap is a user gesture, Chrome allows it
-                                                                    var x = mk("button", "btn btn-sm", "✕"); x.type = "button"; x.setAttribute("aria-label", "Dismiss");
-                                                                    x.onclick = function () { bar.remove(); try { sessionStorage.setItem(SS_BAR, "1"); } catch (e) {} };
-                                                                    bar.append(t, go, x);
-                                                                    document.body.appendChild(bar);
+                                                                function isAppDeepLink() {
+                                                                    var p = new URLSearchParams(location.search);
+                                                                    // Keep this list aligned with the routes/invite parameters used by ARTcher.
+                                                                    return ["event", "room", "team", "invite", "tile", "post", "focus"].some(function (key) {
+                                                                        return p.has(key) && p.get(key) !== "";
+                                                                    });
+                                                                }
+                                                                
+                                                                function closeAppOpenModal() {
+                                                                    var modal = $("app-open-modal");
+                                                                    if (modal) modal.classList.remove("open");
+                                                                }
+                                                                
+                                                                function openAppOpenModal() {
+                                                                    var modal = $("app-open-modal");
+                                                                    if (!modal || modal.classList.contains("open")) return;
+                                                                    modal.classList.add("open");
+                                                                    var openBtn = $("app-open-confirm");
+                                                                    if (openBtn) setTimeout(function () { openBtn.focus(); }, 30);
+                                                                }
+                                                                
+                                                                function buildAppOpenModal() {
+                                                                    if ($("app-open-modal")) return;
+                                                                    var modal = mk("div", "modal-backdrop");
+                                                                    modal.id = "app-open-modal";
+                                                                    modal.onclick = function (e) { if (e.target === modal) closeAppOpenModal(); };
+                                                                    modal.innerHTML =
+                                                                        '<div class="modal-box app-open-modal-box" role="dialog" aria-modal="true" aria-labelledby="app-open-title">' +
+                                                                            '<div class="modal-head">' +
+                                                                                '<div class="ev-head-title">' +
+                                                                                    '<span class="ev-head-ico" aria-hidden="true">↗</span>' +
+                                                                                    '<h3 id="app-open-title">Open in ARTcher?</h3>' +
+                                                                                '</div>' +
+                                                                                '<button type="button" class="btn btn-sm ev-icon-only" id="app-open-close" aria-label="Close" title="Close">✕</button>' +
+                                                                            '</div>' +
+                                                                            '<p class="evlib-sub">This invite or shared link can open directly in the ARTcher app, keeping its event and destination details.</p>' +
+                                                                            '<div class="evqr-actions app-open-actions">' +
+                                                                                '<button type="button" class="btn" id="app-open-browser">Continue in browser</button>' +
+                                                                                '<button type="button" class="btn btn-accent" id="app-open-confirm">Open ARTcher app</button>' +
+                                                                            '</div>' +
+                                                                        '</div>';
+                                                                    var box = modal.querySelector(".app-open-modal-box");
+                                                                    if (box) box.style.maxWidth = "440px";
+                                                                    var actions = modal.querySelector(".app-open-actions");
+                                                                    if (actions) actions.style.display = "flex";
+                                                                    document.body.appendChild(modal);
+                                                                    $("app-open-close").onclick = closeAppOpenModal;
+                                                                    $("app-open-browser").onclick = closeAppOpenModal;
+                                                                    $("app-open-confirm").onclick = function () {
+                                                                        // Navigation is initiated by this tap so Android can launch the installed app.
+                                                                        location.href = intentUrl();
+                                                                    };
+                                                                    document.addEventListener("keydown", function (e) {
+                                                                        if (e.key === "Escape" && modal.classList.contains("open")) closeAppOpenModal();
+                                                                    });
                                                                 }
                                                                 
                                                                 async function initOpenInApp() {
+                                                                    var params = new URLSearchParams(location.search);
                                                                     if (!/Android/i.test(navigator.userAgent) || inApp()) return;
                                                                     if (lsGet(LS_OPENAPP, true) === false) return;
-                                                                    if (new URLSearchParams(location.search).get("noapp") === "1") return;
-                                                                    
+                                                                    if (params.get("noapp") === "1" || !isAppDeepLink()) return;
                                                                     
                                                                     try {
                                                                         if (navigator.getInstalledRelatedApps) {
@@ -11021,13 +11064,8 @@ const APK_DOWNLOAD_URL = "download/ARTcher-v1.11.apk";
                                                                         }
                                                                     } catch (e) {}
                                                                     
-                                                                    showAppBar();
-                                                                    try {
-                                                                        if (!sessionStorage.getItem(SS_TRY)) {
-                                                                            sessionStorage.setItem(SS_TRY, "1");
-                                                                            location.replace(intentUrl());
-                                                                        }
-                                                                    } catch (e) {}
+                                                                    buildAppOpenModal();
+                                                                    openAppOpenModal();
                                                                 }
                                                                 
                                                                 buildUI();
