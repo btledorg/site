@@ -6258,7 +6258,8 @@ Object.assign(window, { startCollaboration, leaveCollaboration, copyCollabInvite
                             const note = evEl("event-post-note");
                             if (note) note.textContent = inEv
                             ? (evIsLive() ? `Posting to event: ${curEvent.name}` : "This event has ended · posting is closed")
-                            : "Posting to the main wall";
+                            : "Posting to the Main wall";
+                            if (typeof syncPostScopeDropdown === "function") syncPostScopeDropdown();
                             renderEventModal();
                         }
                         
@@ -12387,6 +12388,2065 @@ const APK_DOWNLOAD_URL = "download/ARTcher-v1.11.apk";
                                                                         }
                                                                     })();
                                                                     
-                                                                    var lastView = lsGet(LS_LAST_VIEW, "home");
+                                                                    
+/* __ARTCHER_PERF_ZOOM_V4__ ===================================================
+   Zoom performance: wall tile cache + studio transform batching.
+=========================================================================== */
+(function () {
+    const style = document.createElement("style");
+    style.textContent = "#canvas-stage.is-zooming{will-change:transform}";
+    document.head.appendChild(style);
+
+    /* ------------------------------ STUDIO ------------------------------ */
+    let cfW = 0, cfH = 0;
+    function frameDims() {
+        if (!cfW) {
+            const w = canvasFrame.clientWidth, h = canvasFrame.clientHeight;
+            if (w > 0 && h > 0) { cfW = w; cfH = h; }
+            else return [460, 460];                      // view hidden: do not cache
+        }
+        return [cfW, cfH];
+    }
+    const resetDims = () => { cfW = 0; cfH = 0; };
+    if (window.ResizeObserver) new ResizeObserver(resetDims).observe(canvasFrame);
+    window.addEventListener("resize", resetDims);
+    window.addEventListener("orientationchange", resetDims);
+
+    if (typeof clampStudioPan === "function") {
+        clampStudioPan = function () {
+            const d = frameDims(), w = d[0], h = d[1];
+            const radians = studioRotation * Math.PI / 180;
+            const extentX = studioScale * (Math.abs(Math.cos(radians)) * w + Math.abs(Math.sin(radians)) * h);
+            const extentY = studioScale * (Math.abs(Math.sin(radians)) * w + Math.abs(Math.cos(radians)) * h);
+            const keepVisible = 80;
+            const limX = Math.max(0, (extentX + w) / 2 - keepVisible);
+            const limY = Math.max(0, (extentY + h) / 2 - keepVisible);
+            studioPanX = Math.min(limX, Math.max(-limX, studioPanX));
+            studioPanY = Math.min(limY, Math.max(-limY, studioPanY));
+        };
+    }
+
+    if (typeof zoomStudioAt === "function") {
+        zoomStudioAt = function (newScale, anchorX, anchorY) {
+            const clampedScale = Math.min(4, Math.max(0.1, newScale));
+            const d = frameDims(), w = d[0], h = d[1];
+            const cx = anchorX !== undefined ? anchorX : w / 2;
+            const cy = anchorY !== undefined ? anchorY : h / 2;
+            const local = inverseStudioVector(cx - w / 2 - studioPanX, cy - h / 2 - studioPanY, studioScale, studioRotation, studioFlipX);
+            const projected = transformStudioVector(local[0], local[1], clampedScale, studioRotation, studioFlipX);
+            studioPanX = cx - w / 2 - projected[0];
+            studioPanY = cy - h / 2 - projected[1];
+            studioScale = clampedScale;
+            applyStudioTransform();
+        };
+    }
+
+    if (typeof rotateStudioAt === "function") {
+        rotateStudioAt = function (newRotation, anchorX, anchorY) {
+            const d = frameDims(), w = d[0], h = d[1];
+            const cx = anchorX !== undefined ? anchorX : w / 2;
+            const cy = anchorY !== undefined ? anchorY : h / 2;
+            const local = inverseStudioVector(cx - w / 2 - studioPanX, cy - h / 2 - studioPanY, studioScale, studioRotation, studioFlipX);
+            studioRotation = newRotation;
+            const projected = transformStudioVector(local[0], local[1], studioScale, studioRotation, studioFlipX);
+            studioPanX = cx - w / 2 - projected[0];
+            studioPanY = cy - h / 2 - projected[1];
+            applyStudioTransform();
+        };
+    }
+
+    if (typeof applyStudioTransform === "function") {
+        const applyNow = applyStudioTransform;
+        let raf = 0, idleTimer = 0;
+        applyStudioTransform = function () {
+            if (Math.abs(studioScale - 1) <= 0.001) studioScale = 1;
+            clampStudioPan();                              // state stays correct immediately
+            canvasStage.classList.add("is-zooming");
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => canvasStage.classList.remove("is-zooming"), 200);
+            if (raf) return;                               // DOM write: once per frame
+            raf = requestAnimationFrame(() => { raf = 0; applyNow(); });
+        };
+    }
+
+    /* ------------------------------- WALL ------------------------------- */
+    // fewer bitmap sizes -> a small zoom change no longer invalidates every tile
+    if (typeof wallTileBitmapSize === "function") {
+        wallTileBitmapSize = function () {
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const want = CELL_SIZE * scale * dpr;
+            return want <= 80 ? 64 : want <= 112 ? 96 : want <= 160 ? 128 : want <= 224 ? 192 : 256;
+        };
+    }
+
+    // while zooming, reuse whatever bitmap is cached (just scaled); re-render sharp afterwards
+    let wallZooming = false, wallZoomTimer = 0;
+    if (typeof zoomWall === "function") {
+        const _zoomWall = zoomWall;
+        zoomWall = function () {
+            wallZooming = true;
+            clearTimeout(wallZoomTimer);
+            wallZoomTimer = setTimeout(() => {
+                wallZooming = false;
+                if (typeof scheduleWallPaint === "function") scheduleWallPaint();
+            }, 160);
+            return _zoomWall.apply(this, arguments);
+        };
+    }
+    if (typeof window.getCachedTileCanvas === "function") {
+        const _getTile = window.getCachedTileCanvas;
+        window.getCachedTileCanvas = function (entry) {
+            if (wallZooming && entry) {
+                const hit = tileBitmapCache.get(entry.id);
+                if (hit) return hit;
+            }
+            return _getTile.apply(this, arguments);
+        };
+    }
+
+    // do not touch CSS variables / classes on #wall-stage unless the value changed
+    if (typeof applyStageTransform === "function") {
+        let lastPill = "", lastFar = null;
+        applyStageTransform = function () {
+            const stage = document.getElementById("wall-stage");
+            stage.style.transform = `translate(${panX}px, ${panY}px) scale(${scale})`;
+            const pill = Math.min(2.5, 1 / scale).toFixed(2);
+            if (pill !== lastPill) { lastPill = pill; stage.style.setProperty("--pill-s", pill); }
+            const far = scale < 0.28;
+            if (far !== lastFar) { lastFar = far; stage.classList.toggle("far", far); }
+            scheduleWallPaint();
+            updateMinimap();
+        };
+    }
+})();
+
+var lastView = lsGet(LS_LAST_VIEW, "home");
                                                                     var hasCollabInvite = new URLSearchParams(window.location.hash.replace(/^#/, "")).has("collab");
                                                                     if (!hasCollabInvite && (lastView === "draw" || lastView === "wall")) window.switchView(lastView);
+/* ARTCHER_PATCH_V5_START */
+(function () {
+"use strict";
+if (window.__artPatchV5) return;
+window.__artPatchV5 = true;
+
+const $ = id => document.getElementById(id);
+const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function safe(fn) { try { return fn(); } catch (e) { console.error("ARTcher patch v5:", e); } }
+function hook(name, make) {
+    const orig = window[name];
+    if (typeof orig !== "function") { console.warn("ARTcher patch v5: missing function " + name); return; }
+    window[name] = make(orig);
+}
+
+/* ======================================================================
+   STATE
+====================================================================== */
+const COMP_MS = 10 * 60 * 1000;
+let compPhase = "idle";            // idle | invited | countdown | running | ending
+let compZone = null;               // "L" (host) | "R" (guest)
+let compId = "", compCat = "", compEndAt = 0, compInviteTimer = 0, compInvitePulse = 0, compGuestTimer = 0, compPosting = false;
+let compSig = "", postScopeSig = "";
+let refLast = "", refImgKey = "", refImgId = "", refSendBusy = false, refAsked = false;
+let refImgLoading = false, refRequestedFor = "", refRxMeta = null;
+const refRx = new Map();
+const REF_CHUNK = 40000;
+
+const COMP_CATS = [
+    "A cat wearing a tiny hat", "Jeepney in the rain", "A haunted barangay hall", "A robot eating halo-halo",
+    "A mythical creature at the market", "My dream house", "A superhero sari-sari store owner", "An underwater city",
+    "A dragon who loves coffee", "A giant mango monster", "A picnic in space", "Typhoon survival kit",
+    "Fiesta parade", "A sleepy volcano", "Tricycle racing champions", "Manila skyline in the year 3000",
+    "A friendly ghost", "A pirate ship made of food", "Night market adventure", "A teacher who is secretly a wizard",
+    "A cozy rainy-day cafe", "A dinosaur in a school uniform", "A flying carabao", "A treasure map",
+    "An alien visits a fiesta", "A cozy reading nook", "A cute monster under the bed", "A giant bubble tea",
+    "A city made of candy", "Birthday party in space", "Sunrise mountain hike", "A robot gardener",
+    "A chibi self-portrait", "A dancing banana", "A winter wonderland", "A lighthouse in a storm",
+    "A magic door to somewhere", "A pet that rules the world", "Ice cream truck of the future", "A giant glowing parol"
+];
+function pickCat(not) {
+    let c;
+    do { c = COMP_CATS[Math.floor(Math.random() * COMP_CATS.length)]; } while (c === not && COMP_CATS.length > 1);
+    return c;
+}
+let compPreCat = pickCat();
+
+/* ======================================================================
+   CSS (Canvas Reset View button + Team + Post + Competition + Tab Scroll + Tips)
+====================================================================== */
+function injectCss() {
+    if ($("artpatch-v5-css")) return;
+    const s = document.createElement("style");
+    s.id = "artpatch-v5-css";
+    s.textContent = `
+/* ---------- 1. canvas border ---------- */
+#canvas-stage{box-shadow:0 0 0 1px rgba(15,23,42,.22),0 8px 24px rgba(15,23,42,.16)}
+#canvas-stage::after{content:"";position:absolute;inset:0;border:2px solid var(--accent,#1d4ed8);border-radius:2px;pointer-events:none;z-index:3}
+#canvas-frame{overscroll-behavior:contain}
+#canvas-frame.pan-ready,#canvas-frame.pan-ready *{cursor:grab!important}
+#canvas-frame.is-panning,#canvas-frame.is-panning *{cursor:grabbing!important}
+
+/* ---------- 2. floating reset view button on canvas ---------- */
+.view-reset-btn{position:absolute;top:10px;left:10px;z-index:60;display:inline-flex;align-items:center;gap:5px;border:1px solid #cbd5e1;border-radius:12px;padding:7px 12px;font-weight:800;font-size:12px;line-height:1;font-family:inherit;background:var(--surface,#fff);color:var(--ink,#0f172a);box-shadow:0 4px 12px rgba(15,23,42,.16);cursor:pointer;transition:transform .12s,border-color .15s}
+.view-reset-btn:hover{border-color:var(--accent,#1d4ed8)}
+.view-reset-btn:active{transform:scale(.97)}
+.view-reset-btn[hidden]{display:none!important}
+button.is-locked,.is-locked{opacity:.45}
+
+/* ---------- 3. team tab revamp (12px radius) ---------- */
+#pane-team .tm-hero{background:var(--surface,#fff)!important;color:var(--ink,#0f172a)!important;border:1px solid #e2e8f0!important;border-radius:12px!important;box-shadow:none!important}
+#pane-team .tm-hero-ico{background:var(--accent-soft,#eff6ff)!important;color:var(--accent,#1d4ed8)!important;border:1px solid color-mix(in srgb,var(--accent,#1d4ed8) 18%,transparent)!important;border-radius:12px!important}
+#pane-team .tm-hero strong,#pane-team .tm-hero .tm-title{color:var(--ink,#0f172a)!important;font-weight:800!important}
+#pane-team .tm-hero small,#pane-team .tm-hero .tm-sub{color:var(--muted,#64748b)!important;opacity:1!important}
+#pane-team .tm-pill,#pane-team .tm-status-badge{border-radius:12px!important;font-weight:700!important}
+#pane-team .tm-btn{border-radius:12px!important;border:1px solid #e2e8f0!important;background:var(--surface,#fff)!important;font-weight:700!important;box-shadow:none!important}
+#pane-team .tm-btn.primary{background:var(--accent,#1d4ed8)!important;color:#fff!important;border-color:transparent!important}
+#pane-team .tm-btn.danger{background:#fef2f2!important;color:#dc2626!important;border-color:#fecaca!important}
+#pane-team .tm-radio-card,#pane-team .tm-card,#pane-team .tm-box{border-radius:12px!important;border:1px solid #e2e8f0!important;background:var(--surface,#fff)!important;box-shadow:none!important}
+#pane-team .tm-member{border-radius:12px!important;border:1px solid #e2e8f0!important;background:var(--surface,#fff)!important}
+#pane-team input[type="text"],#pane-team input[type="search"]{border-radius:12px!important;border:1.5px solid #e2e8f0!important;background:var(--surface,#fff)!important}
+#pane-team input[type="text"]:focus,#pane-team input[type="search"]:focus{outline:none!important;border-color:var(--accent,#1d4ed8)!important}
+
+/* ---------- 4. post tab revamp (grouped publishing cards, 12px radius) ---------- */
+#pane-post .pp-hero,#pane-post #event-post-note,#pane-post #post-scope,#pane-post #studio-stats{display:none!important}
+.ps-card{border:1px solid #e2e8f0;border-radius:12px;background:var(--surface,#fff);padding:12px 14px;margin-bottom:10px}
+.ps-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;user-select:none}
+.ps-kicker{font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted,#64748b)}
+#post-scope-select{width:100%;appearance:none;-webkit-appearance:none;border-radius:12px;border:1.5px solid #e2e8f0;padding:10px 36px 10px 12px;font-family:inherit;font-size:13.5px;font-weight:700;color:var(--ink,#0f172a);background-color:var(--surface,#fff);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:16px;cursor:pointer;transition:border-color .15s}
+#post-scope-select:focus{outline:none;border-color:var(--accent,#1d4ed8)}
+.ps-dest-sub{margin:7px 2px 0;font-size:11.5px;font-weight:600;color:var(--muted,#64748b)}
+#pane-post #author-input{width:100%;border-radius:12px!important;border:1.5px solid #e2e8f0!important;padding:10px 12px!important;font-size:13.5px!important;font-weight:700!important;background:var(--surface,#fff)!important;margin:0!important;transition:border-color .15s}
+#pane-post #author-input:focus{outline:none!important;border-color:var(--accent,#1d4ed8)!important;box-shadow:none!important}
+#pane-post #author-input:disabled{opacity:.55;background:#f8fafc!important}
+.ps-anon-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:9px;padding:9px 12px;border-radius:12px;border:1px dashed #cbd5e1;background:var(--surface,#fff);cursor:pointer;transition:border-color .15s,background .15s}
+.ps-anon-row:has(#post-anonymous:checked){border-style:solid;border-color:var(--accent,#1d4ed8);background:var(--accent-soft,#eff6ff)}
+.ps-anon-text{display:flex;flex-direction:column;gap:1px}
+.ps-anon-text strong{font-size:12.5px;font-weight:700;color:var(--ink,#0f172a)}
+.ps-anon-text small{font-size:11px;font-weight:600;color:var(--muted,#64748b)}
+#pane-post #post-anonymous{width:17px;height:17px;accent-color:var(--accent,#1d4ed8);margin:0;flex:none;cursor:pointer}
+#post-meter{border-radius:12px!important;padding:12px 14px!important;background:var(--surface,#fff)!important;border:1px solid #e2e8f0!important;margin-bottom:10px!important}
+#pm-fill{height:100%!important;min-height:7px;border-radius:12px;transition:width .3s ease,background .2s}
+#post-meter[data-state="empty"] #pm-fill{background:#cbd5e1}
+#post-meter[data-state="ok"] #pm-fill{background:#16a34a}
+#post-meter[data-state="mid"] #pm-fill{background:#d97706}
+#post-meter[data-state="big"] #pm-fill{background:var(--accent,#1d4ed8)}
+.ps-meter-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px}
+#pane-post #pm-hint{font-size:11.5px!important;font-weight:600!important;color:var(--muted,#64748b)!important;margin:0!important}
+.ps-stats-pill{flex:none;padding:3px 9px;border-radius:12px;background:#f8fafc;border:1px solid #e2e8f0;font-size:11px;font-weight:700;color:var(--muted,#64748b);white-space:nowrap;user-select:none}
+#pane-post #submit-btn{width:100%;padding:13px 18px!important;border:0!important;border-radius:12px!important;font-size:14.5px!important;font-weight:800!important;letter-spacing:.01em;color:#fff!important;background:var(--accent,#1d4ed8)!important;box-shadow:0 2px 8px rgba(15,23,42,.12)!important;transition:transform .1s,opacity .15s}
+#pane-post #submit-btn:not(:disabled):active{transform:scale(.99)}
+#pane-post #submit-btn:disabled{background:#e2e8f0!important;color:#94a3b8!important;box-shadow:none!important}
+.ps-util-head{display:flex;align-items:center;justify-content:space-between;margin:14px 2px 7px;padding-top:12px;border-top:1px solid #e2e8f0}
+#pane-post .sheet-actions,#pane-post .post-actions{margin-top:0!important;padding-top:0!important;border-top:0!important}
+
+/* ---------- 5. competition (12px radius) ---------- */
+body.comp-locked #canvas-frame{pointer-events:none}
+body.comp-on #ref-layer,body.comp-on #ref-overlay-layer{display:none!important}
+body.comp-on .tool-btn[data-tool="fill"],body.comp-on .tool-btn[data-tool="shape"],body.comp-on #sym-btn,body.comp-on .shape-btn{opacity:.35;pointer-events:none}
+#comp-zones{position:absolute;inset:0;pointer-events:none;z-index:4}
+#comp-zones[hidden]{display:none}
+.cz{position:absolute;top:0;bottom:0;width:50%}
+.cz-L{left:0}.cz-R{right:0}
+.cz.theirs{background:repeating-linear-gradient(135deg,rgba(100,116,139,.14) 0 8px,rgba(100,116,139,.03) 8px 16px)}
+.cz.mine{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--accent,#1d4ed8) 38%,transparent)}
+.cz-tag{position:absolute;top:8px;left:50%;transform:translateX(-50%);padding:3px 10px;border-radius:12px;background:rgba(15,23,42,.85);color:#fff;font-weight:700;font-size:calc(var(--u,1px) * 12);white-space:nowrap;max-width:90%;overflow:hidden;text-overflow:ellipsis}
+.cz.mine .cz-tag{background:var(--accent,#1d4ed8)}
+.cz-mid{position:absolute;left:50%;top:0;bottom:0;border-left:2px dashed var(--accent,#1d4ed8);transform:translateX(-1px)}
+#comp-hud{position:fixed;top:calc(env(safe-area-inset-top,0px) + 8px);left:50%;transform:translateX(-50%);z-index:900;display:flex;align-items:center;gap:10px;padding:7px 14px;border-radius:12px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid #e2e8f0;font-weight:700;font-size:12.5px;line-height:1;box-shadow:0 4px 16px rgba(15,23,42,.12);max-width:calc(100vw - 16px);pointer-events:none}
+#comp-hud[hidden]{display:none}
+#comp-hud .ch-cat{max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#comp-hud .ch-side{color:var(--muted,#64748b);font-size:11px;white-space:nowrap}
+#comp-hud .ch-time{font-family:"JetBrains Mono",monospace;font-weight:800;font-size:14px;background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8);padding:4px 10px;border-radius:12px}
+#comp-hud.hot .ch-time{background:#dc2626;color:#fff;animation:cpPulse 1s infinite}
+@keyframes cpPulse{50%{opacity:.65}}
+#comp-count{position:fixed;inset:0;z-index:1000;display:grid;place-content:center;text-align:center;gap:10px;background:rgba(15,23,42,.88);color:#fff;backdrop-filter:blur(4px)}
+#comp-count[hidden]{display:none}
+#comp-count .cc2-label{font-weight:800;font-size:12px;letter-spacing:.14em;opacity:.75}
+#comp-count .cc2-cat{font-weight:900;font-size:clamp(20px,5vw,34px);padding:0 22px}
+#comp-count .cc2-num{font-weight:900;font-size:clamp(90px,28vw,200px);line-height:1}
+#comp-count .cc2-num.pop{animation:cpPop .9s ease-out}
+@keyframes cpPop{0%{transform:scale(1.5);opacity:0}25%{opacity:1}100%{transform:scale(.95);opacity:.85}}
+#comp-invite-modal{position:fixed;inset:0;z-index:1100;display:grid;place-items:center;padding:16px;background:rgba(15,23,42,.55);backdrop-filter:blur(3px)}
+#comp-invite-modal[hidden]{display:none}
+#comp-invite-modal .cim-box{width:min(400px,100%);border-radius:12px;padding:20px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid #e2e8f0;box-shadow:0 16px 40px rgba(15,23,42,.2);display:flex;flex-direction:column;gap:12px}
+#comp-invite-modal .cim-title{font-weight:800;font-size:17px;margin:0}
+#comp-invite-modal .cim-topic{padding:10px 14px;border-radius:12px;background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8);border:1px solid color-mix(in srgb,var(--accent,#1d4ed8) 20%,transparent);font-weight:800;font-size:14.5px}
+#comp-invite-modal .cim-desc{margin:0;font-size:13px;line-height:1.5;color:var(--muted,#64748b)}
+.cp-wrap{display:flex;flex-direction:column;gap:10px;font-size:13px}
+.cp-hero{display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:12px;background:var(--surface,#fff);color:var(--ink,#0f172a);border:1px solid #e2e8f0}
+.cp-hero-ico{width:38px;height:38px;border-radius:12px;background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8);border:1px solid color-mix(in srgb,var(--accent,#1d4ed8) 18%,transparent);display:grid;place-items:center;flex:none}
+.cp-hero strong{display:block;font-size:14.5px;font-weight:800}
+.cp-hero small{display:block;color:var(--muted,#64748b);font-size:12px;margin-top:2px}
+.cp-card{border:1px solid #e2e8f0;border-radius:12px;padding:12px 14px;background:var(--surface,#fff)}
+.cp-label{font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted,#64748b)}
+.cp-cat{font-weight:800;font-size:17px;line-height:1.3;margin:4px 0 10px}
+.cp-row{display:flex;gap:8px}
+.cp-btn{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;padding:8px 14px;border-radius:12px;border:1px solid #e2e8f0;background:var(--surface,#fff);color:inherit;font-weight:700;font-size:13px;font-family:inherit;cursor:pointer}
+.cp-btn.primary{background:var(--accent,#1d4ed8);color:#fff;border-color:transparent}
+.cp-btn.danger{color:#dc2626;background:#fef2f2;border-color:#fecaca}
+.cp-btn:disabled{opacity:.45;cursor:not-allowed}
+.cp-rules{margin:6px 0 0;padding-left:18px;color:var(--muted,#64748b);font-size:12px;line-height:1.6}
+.cp-note{margin:0;font-size:12px;color:var(--muted,#64748b);line-height:1.45}
+.sheet-tabs{overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
+.sheet-tabs::-webkit-scrollbar{display:none}
+.sheet-tab{flex:none}
+.sheet-tab[data-pane="compete"]{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.sheet-tab.has-alert{animation:cpPulse 1s infinite;box-shadow:0 0 0 2px var(--accent,#1d4ed8)}
+
+/* ---------- 6. did you know / rotating tips card below sheet ---------- */
+#art-tips-card{display:flex;align-items:flex-start;gap:10px;width:100%;max-width:100%;min-width:0;margin-top:10px;padding:11px 13px;border-radius:12px;border:1px solid #e2e8f0;background:var(--surface,#fff);color:var(--ink,#0f172a);box-sizing:border-box}
+#art-tips-card[hidden]{display:none!important}
+.atc-ico{width:28px;height:28px;border-radius:12px;background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8);border:1px solid color-mix(in srgb,var(--accent,#1d4ed8) 18%,transparent);display:grid;place-items:center;flex:none;margin-top:1px}
+.atc-body{flex:1;min-width:0;cursor:pointer}
+.atc-kicker{display:block;font-size:10px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--accent,#1d4ed8);margin-bottom:2px}
+.atc-text{margin:0;font-size:12px;font-weight:600;line-height:1.45;color:var(--muted,#64748b);word-break:normal;overflow-wrap:break-word;transition:opacity .18s}
+.atc-text.fade{opacity:.2}
+.atc-close{flex:none;width:26px;height:26px;border-radius:12px;border:1px solid transparent;background:transparent;color:var(--muted,#64748b);display:grid;place-items:center;cursor:pointer;padding:0;transition:background .15s,color .15s}
+.atc-close:hover{background:#f1f5f9;color:var(--ink,#0f172a)}
+.atc-close:active{transform:scale(.94)}
+`;
+    document.head.appendChild(s);
+}
+
+/* ======================================================================
+1. POST TAB REVAMP (MERGED DESTINATION CARD, ARTIST CARD, COMBINED METER)
+====================================================================== */
+function cleanWallLabel(raw) {
+    return String(raw || "Main wall")
+        .replace(/^[\p{Extended_Pictographic}\uFE0F\s]+/gu, "")
+        .trim() || "Main wall";
+}
+function syncPostScopeDropdown() {
+    const pane = $("pane-post");
+    if (!pane) return;
+    const scope = $("post-scope");
+    const btns = scope ? Array.from(scope.querySelectorAll(".ps-btn")) : [];
+    const activeBtn = btns.find(b => b.classList.contains("on")) || btns[0] || null;
+    const label = activeBtn ? activeBtn.textContent.trim() : "Main wall";
+    const clean = cleanWallLabel(label);
+    const isMain = /main/i.test(clean);
+    const eventEnded = typeof curEvent !== "undefined" && curEvent && typeof evIsLive === "function" && !evIsLive();
+
+    let destCard = $("ps-dest-card");
+    if (!destCard) {
+        destCard = mk("div", "ps-card");
+        destCard.id = "ps-dest-card";
+        destCard.innerHTML =
+            '<div class="ps-card-head">' +
+                '<span class="ps-kicker">Upload Destination</span>' +
+            '</div>' +
+            '<div id="ps-dest-select-slot"></div>' +
+            '<p class="ps-dest-sub" id="ps-dest-sub">Visible to everyone on the Main wall.</p>';
+        pane.prepend(destCard);
+    }
+
+    const slot = $("ps-dest-select-slot");
+    let sel = $("post-scope-select");
+    if (btns.length > 0) {
+        if (!sel && slot) {
+            sel = document.createElement("select");
+            sel.id = "post-scope-select";
+            sel.setAttribute("aria-label", "Choose destination wall");
+            slot.appendChild(sel);
+            sel.addEventListener("change", e => {
+                const idx = Number(e.target.value);
+                const target = Array.from(scope.querySelectorAll(".ps-btn"))[idx];
+                if (target) target.click();
+                syncPostScopeDropdown();
+            });
+        }
+        const sig = btns.map((b, i) => i + ":" + b.textContent.trim() + ":" + (b.classList.contains("on") ? "1" : "0") + ":" + (b.disabled ? "d" : "e")).join("|");
+        if (sel && sig !== postScopeSig) {
+            postScopeSig = sig;
+            const activeIdx = Math.max(0, btns.findIndex(b => b.classList.contains("on")));
+            sel.innerHTML = "";
+            btns.forEach((b, i) => {
+                const opt = document.createElement("option");
+                opt.value = String(i);
+                opt.textContent = b.textContent.trim();
+                opt.disabled = !!b.disabled;
+                if (i === activeIdx) opt.selected = true;
+                sel.appendChild(opt);
+            });
+            sel.value = String(activeIdx);
+        }
+    } else if (slot && !sel) {
+        slot.innerHTML = '<div style="font-size:14px;font-weight:800;color:var(--ink,#0f172a)">Main wall</div>';
+    }
+
+    const sub = $("ps-dest-sub");
+    if (sub) {
+        sub.textContent = eventEnded
+            ? "This event has ended · posting is closed."
+            : (isMain ? "Visible to everyone on the Main wall." : ("Posting to " + clean + " event wall."));
+    }
+
+    const statsSrc = $("studio-stats");
+    const statsPill = $("ps-stats-pill");
+    if (statsSrc && statsPill) {
+        const txt = statsSrc.textContent.trim();
+        if (txt && statsPill.textContent !== txt) statsPill.textContent = txt;
+    }
+
+    const anon = $("post-anonymous");
+    const author = $("author-input");
+    if (anon && author) {
+        author.disabled = !!anon.checked;
+    }
+}
+
+function buildPostArea() {
+    const pane = $("pane-post");
+    if (!pane) return;
+    const oldHero = pane.querySelector(".pp-hero");
+    if (oldHero) oldHero.remove();
+
+    syncPostScopeDropdown();
+
+    const author = $("author-input");
+    const anon = $("post-anonymous");
+    if (author && !$("ps-artist-card")) {
+        const card = mk("div", "ps-card");
+        card.id = "ps-artist-card";
+        const head = mk("div", "ps-card-head");
+        head.innerHTML = '<label class="ps-kicker" for="author-input">Artist</label>';
+        card.appendChild(head);
+
+        const oldAnonLabel = anon ? anon.closest("label") : null;
+        author.before(card);
+        author.setAttribute("placeholder", "Your artist name");
+        card.appendChild(author);
+
+        if (anon) {
+            const anonRow = mk("label", "ps-anon-row");
+            anonRow.setAttribute("for", "post-anonymous");
+            anonRow.innerHTML =
+                '<span class="ps-anon-text">' +
+                    '<strong>Post anonymously</strong>' +
+                    '<small>Hides your name on the wall card</small>' +
+                '</span>';
+            anonRow.appendChild(anon);
+            card.appendChild(anonRow);
+            if (oldAnonLabel && oldAnonLabel !== anonRow) oldAnonLabel.remove();
+        }
+    }
+
+    const meter = $("post-meter");
+    const hint = $("pm-hint");
+    if (meter && hint && !$("ps-meter-foot")) {
+        const foot = mk("div");
+        foot.id = "ps-meter-foot";
+        foot.className = "ps-meter-foot";
+        hint.before(foot);
+        foot.appendChild(hint);
+
+        const pill = mk("span", "ps-stats-pill");
+        pill.id = "ps-stats-pill";
+        const statsSrc = $("studio-stats");
+        pill.textContent = statsSrc ? statsSrc.textContent.trim() : "0 strokes";
+        foot.appendChild(pill);
+    }
+
+    const submitBtn = $("submit-btn");
+    if (submitBtn && !$("ps-util-head")) {
+        const nextEl = submitBtn.nextElementSibling;
+        const utilRow = (nextEl && nextEl.id === "studio-stats") ? nextEl.nextElementSibling : nextEl;
+        if (utilRow) {
+            const uHead = mk("div", "ps-util-head");
+            uHead.id = "ps-util-head";
+            uHead.innerHTML = '<span class="ps-kicker">Export &amp; canvas</span>';
+            utilRow.before(uHead);
+        }
+    }
+}
+
+hook("refreshSizeUI", o => function () {
+    const r = o.apply(this, arguments);
+    safe(() => {
+        const meter = $("post-meter"), hint = $("pm-hint");
+        if (!meter || !hint) return;
+        const copy = {
+            empty: "Canvas is blank. Draw first!",
+            ok: "Ready to post.",
+            mid: "Rich detail · ready.",
+            big: "Large piece · takes a moment."
+        };
+        if (copy[meter.dataset.state]) hint.textContent = copy[meter.dataset.state];
+    });
+    return r;
+});
+
+/* ======================================================================
+2. RESET VIEW ON CANVAS (zoom 100%, position, rotation, flip)
+====================================================================== */
+function resetStudioView() {
+    studioScale = 1;
+    studioPanX = 0;
+    studioPanY = 0;
+    studioRotation = 0;
+    studioFlipX = false;
+    applyStudioTransform();
+    haptic(8);
+    showToast("View reset: 100% zoom, position, rotation and flip");
+}
+window.resetStudioView = resetStudioView;
+
+function buildViewReset() {
+    const frame = $("canvas-frame") || (typeof canvasFrame !== "undefined" ? canvasFrame : null);
+    if (!frame || $("view-reset-btn")) return;
+    const b = mk("button", "view-reset-btn");
+    b.id = "view-reset-btn"; b.type = "button"; b.hidden = true;
+    b.innerHTML = '<span aria-hidden="true">\u27F2</span> Reset view';
+    b.title = "Reset zoom to 100%, position, rotation and flip";
+    ["touchstart", "pointerdown", "mousedown"].forEach(ev => b.addEventListener(ev, e => e.stopPropagation(), { passive: true }));
+    b.addEventListener("click", e => { e.stopPropagation(); resetStudioView(); });
+    frame.appendChild(b);
+}
+
+/* ======================================================================
+3. NO NEW DRAWING LAYERS IN COLLAB / COMPETITION
+====================================================================== */
+function layersLocked() { return !!collabChannel || compPhase !== "idle"; }
+hook("addDrawLayer", o => function () {
+    if (layersLocked()) {
+        showToast(collabChannel ? "New layers are disabled in a shared room" : "New layers are disabled during a competition");
+        haptic(12);
+        return;
+    }
+    return o.apply(this, arguments);
+});
+
+/* ======================================================================
+4. COLLAB TRACER SYNC (image + position + rotation + sizing)
+====================================================================== */
+function stageW() { return canvasStage.offsetWidth || 460; }
+function imgKey() { const s = $("ref-img").getAttribute("src") || ""; return s.length + ":" + s.slice(-32); }
+function refSig() {
+    if (!refState.loaded) return "none";
+    const W = stageW();
+    return [
+        imgKey(),
+        Math.round(refState.x / W * 1000),
+        Math.round(refState.y / W * 1000),
+        Math.round(refState.rot),
+        Math.round((refState.scale || 1) * 1000)
+    ].join("|");
+}
+function refInRoom() { return !!collabChannel && collabChannel.state === "joined" && compPhase === "idle"; }
+function refMeta() {
+    const W = stageW();
+    return {
+        peerId: collabSelfKey,
+        loaded: !!refState.loaded,
+        nx: refState.x / W,
+        ny: refState.y / W,
+        rot: refState.rot,
+        scale: refState.scale || 1,
+        imgId: refImgId,
+        t: Date.now()
+    };
+}
+function refShrink(src) {
+    return new Promise(res => {
+        const im = new Image();
+        im.onload = () => {
+            const k = Math.min(1, 900 / Math.max(im.naturalWidth, im.naturalHeight));
+            const c = document.createElement("canvas");
+            c.width = Math.max(1, Math.round(im.naturalWidth * k));
+            c.height = Math.max(1, Math.round(im.naturalHeight * k));
+            const x = c.getContext("2d");
+            x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height);
+            x.drawImage(im, 0, 0, c.width, c.height);
+            let q = 0.8, out = c.toDataURL("image/jpeg", q);
+            while (out.length > 1200000 && q > 0.35) { q -= 0.15; out = c.toDataURL("image/jpeg", q); }
+            res(out.length <= 1500000 ? out : null);
+        };
+        im.onerror = () => res(null);
+        im.src = src;
+    });
+}
+async function refSendImage(id) {
+    const data = await refShrink($("ref-img").getAttribute("src") || "");
+    if (!data) { showToast("That tracing image is too large to share live"); return false; }
+    const count = Math.ceil(data.length / REF_CHUNK);
+    for (let i = 0; i < count; i++) {
+        const ok = await collabSend("ref-chunk", { peerId: collabSelfKey, id, index: i, count, data: data.slice(i * REF_CHUNK, (i + 1) * REF_CHUNK) });
+        if (!ok) return false;
+    }
+    return true;
+}
+async function refBroadcast() {
+    if (refSendBusy) return;
+    refSendBusy = true;
+    try {
+        if (!refState.loaded) {
+            refImgKey = ""; refImgId = "";
+            await collabSend("ref-meta", refMeta());
+            return;
+        }
+        const key = imgKey();
+        if (key !== refImgKey) {
+            const id = collabSelfKey + ":" + Date.now();
+            const ok = await refSendImage(id);
+            if (!ok) return;
+            refImgKey = key; refImgId = id;
+        }
+        await collabSend("ref-meta", refMeta());
+    } finally { refSendBusy = false; }
+}
+function applyMetaFields(m) {
+    const W = stageW();
+    refState.x = Math.max(-3, Math.min(3, m.nx)) * W;
+    refState.y = Math.max(-3, Math.min(3, m.ny)) * W;
+    refState.rot = m.rot;
+    const rs = $("ref-rot-slider");
+    if (rs) rs.value = Math.round(m.rot);
+    if (Number.isFinite(m.scale) && m.scale > 0) {
+        const sc = Math.max(0.1, Math.min(5, m.scale));
+        refState.scale = sc;
+        const ss = $("ref-scale-slider");
+        if (ss) ss.value = Math.round(sc * 100);
+    }
+}
+function refApplyImage(url, id) {
+    const img = $("ref-img");
+    refImgLoading = true;
+    refImgId = id;
+    img.onload = () => {
+        img.onload = null; img.onerror = null;
+        refImgLoading = false;
+        refState = { loaded: true, visible: true, grayscale: false, x: 0, y: 0, scale: 1, opacity: 0.35, rot: 0 };
+        [["ref-opacity-slider", 35], ["ref-scale-slider", 100], ["ref-rot-slider", 0]].forEach(p => { const s = $(p[0]); if (s) s.value = p[1]; });
+        const g = $("ref-gray-btn"); if (g) g.classList.remove("active");
+        const vb = $("ref-vis-btn"); if (vb) vb.textContent = "Hide";
+        $("ref-layer").hidden = false; $("ref-empty-state").hidden = true;
+        $("ref-controls").hidden = false; $("ref-tab-dot").hidden = false;
+        refOverlayOn = true;
+        if (refRxMeta && refRxMeta.imgId === id) applyMetaFields(refRxMeta);
+        updateRefTransform();
+        refImgKey = imgKey();
+        refLast = refSig();
+        showToast("Tracing image synced from your teammate");
+    };
+    img.onerror = () => { img.onerror = null; refImgLoading = false; };
+    img.src = url;
+}
+function refRemoveSilently() {
+    removeSavedReferenceDraft();
+    refState.loaded = false;
+    $("ref-img").removeAttribute("src");
+    $("ref-layer").hidden = true; $("ref-controls").hidden = true;
+    $("ref-empty-state").hidden = false; $("ref-tab-dot").hidden = true;
+    syncRefOverlay();
+    refImgKey = ""; refImgId = "";
+    refLast = refSig();
+    showToast("Tracing image removed by your teammate");
+}
+function refRecvChunk(p) {
+    if (!collabChannel || !p || p.peerId === collabSelfKey || compPhase !== "idle") return;
+    if (typeof p.id !== "string" || !Number.isInteger(p.index) || !Number.isInteger(p.count) || p.count < 1 || p.count > 40 ||
+        p.index < 0 || p.index >= p.count || typeof p.data !== "string" || p.data.length > REF_CHUNK + 10) return;
+    let t = refRx.get(p.id);
+    if (!t) {
+        if (refRx.size > 3) refRx.clear();
+        t = { count: p.count, parts: new Array(p.count), n: 0 };
+        refRx.set(p.id, t);
+    }
+    if (t.count !== p.count || t.parts[p.index] != null) return;
+    t.parts[p.index] = p.data; t.n++;
+    if (t.n === t.count) {
+        refRx.delete(p.id);
+        const url = t.parts.join("");
+        if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(url)) refApplyImage(url, p.id);
+    }
+}
+function refRecvMeta(p) {
+    if (!collabChannel || !p || p.peerId === collabSelfKey || compPhase !== "idle") return;
+    if (!p.loaded) { if (refState.loaded) refRemoveSilently(); return; }
+    if (!Number.isFinite(p.nx) || !Number.isFinite(p.ny) || !Number.isFinite(p.rot)) return;
+    refRxMeta = p;
+    if (p.imgId !== refImgId || !refState.loaded) {
+        if (refImgLoading) return;
+        if (refRequestedFor !== p.imgId) {
+            refRequestedFor = p.imgId;
+            collabSend("ref-request", { peerId: collabSelfKey });
+        }
+        return;
+    }
+    applyMetaFields(p);
+    updateRefTransform();
+    refLast = refSig();
+}
+function refRecvRequest(p) {
+    if (!collabChannel || !p || p.peerId === collabSelfKey || !refState.loaded || compPhase !== "idle") return;
+    refImgKey = ""; refLast = "";
+}
+
+/* ======================================================================
+5. COMPETITION MODE
+====================================================================== */
+function compBlocks() { return compPhase === "countdown" || compPhase === "running" || compPhase === "ending"; }
+function setPhase(p) { compPhase = p; compApply(); }
+function compApply() {
+    const active = compBlocks();
+    document.body.classList.toggle("comp-on", active);
+    document.body.classList.toggle("comp-locked", compPhase === "countdown" || compPhase === "ending");
+    const ctab = document.querySelector('.sheet-tab[data-pane="compete"]');
+    if (ctab) ctab.classList.toggle("has-alert", compPhase === "invited" && !collabIsHost);
+    paintZones();
+    hudPaint();
+}
+function roomCount() { try { return collabChannel ? Object.keys(collabChannel.presenceState()).length : 0; } catch (e) { return 0; } }
+function compNames() {
+    const out = { L: "Host", R: "Guest" };
+    try {
+        Object.entries(collabChannel.presenceState()).forEach(([k, v]) => {
+            const m = Array.isArray(v) ? (v[0] || {}) : (v || {});
+            const nm = String(m.name || "Artist").slice(0, 20);
+            if (m.host) out.L = nm; else out.R = nm;
+        });
+    } catch (e) {}
+    return out;
+}
+function strokeZone(st) {
+    if (!st || !Array.isArray(st.p) || !st.p.length) return null;
+    let sum = 0;
+    for (const pt of st.p) sum += pt[0];
+    return (sum / st.p.length) < 250 ? "L" : "R";
+}
+function compRadius() {
+    if (currentTool === "eraser") return currentSize * 0.5 + 1;
+    const m = { pen: 0.5, dashed: 0.5, marker: 0.7, highlighter: 1.2, spray: 1.6 }[currentBrushKind] || 0.5;
+    return Math.min(120, currentSize * m + 1);
+}
+
+/* keep every stroke inside the artist's own half */
+hook("getCanvasPoint", o => function () {
+    const p = o.apply(this, arguments);
+    if (compPhase !== "running" || !compZone) return p;
+    const r = compRadius();
+    const lo = compZone === "L" ? r : 250 + r;
+    const hi = compZone === "L" ? 250 - r : 500 - r;
+    return [Math.round(Math.min(hi, Math.max(lo, p[0]))), p[1]];
+});
+hook("setTool", o => function (t) {
+    if (compBlocks() && (t === "shape" || t === "fill" || (typeof isShapeTool === "function" && isShapeTool(t)))) {
+        showToast("Only brush, eraser and picker in a competition");
+        return;
+    }
+    return o.apply(this, arguments);
+});
+hook("addText", o => function () {
+    if (compBlocks()) { showToast("Text is off during a competition"); return null; }
+    return o.apply(this, arguments);
+});
+hook("cycleSymmetry", o => function () {
+    if (compBlocks()) { showToast("Symmetry is off during a competition"); return; }
+    return o.apply(this, arguments);
+});
+hook("clearCanvas", o => function () {
+    if (compBlocks() && !compPosting) { showToast("You can't clear the canvas during a competition"); return; }
+    return o.apply(this, arguments);
+});
+hook("submitToWall", o => function () {
+    if (compPhase !== "idle") { showToast("Posting is automatic when the competition ends"); return; }
+    return o.apply(this, arguments);
+});
+hook("handleRefUpload", o => function (ev) {
+    if (compPhase !== "idle") {
+        showToast("Tracing is off during a competition");
+        if (ev && ev.target) ev.target.value = "";
+        return;
+    }
+    return o.apply(this, arguments);
+});
+/* undo only removes the artist's own strokes */
+hook("undoStroke", o => function () {
+    if (!compBlocks()) return o.apply(this, arguments);
+    if (compPhase !== "running") return;
+    const lyr = layers.find(l => l.id === collabSharedLayerId && l.type === "draw");
+    if (!lyr) return;
+    for (let i = lyr.strokes.length - 1; i >= 0; i--) {
+        const st = lyr.strokes[i];
+        if (strokeZone(st) === compZone) {
+            lyr.strokes.splice(i, 1);
+            lyr.redoStack.push(st);
+            if (st.__collabId) collabSend("stroke-remove", { peerId: collabSelfKey, strokeId: st.__collabId });
+            haptic(6);
+            redrawStudio();
+            updateHistoryUI();
+            scheduleDraftSave();
+            return;
+        }
+    }
+    showToast("Nothing of yours to undo");
+});
+hook("leaveCollaboration", o => function () {
+    if (compPhase !== "idle") compEnd("Competition ended: the room was closed");
+    refLast = ""; refAsked = false; refImgId = ""; refImgKey = ""; refRequestedFor = "";
+    return o.apply(this, arguments);
+});
+
+/* ---------- overlays ---------- */
+function buildZones() {
+    if ($("comp-zones")) return;
+    const z = mk("div"); z.id = "comp-zones"; z.hidden = true;
+    z.innerHTML = '<div class="cz cz-L"><span class="cz-tag"></span></div><div class="cz cz-R"><span class="cz-tag"></span></div><div class="cz-mid"></div>';
+    canvasStage.appendChild(z);
+}
+function paintZones() {
+    const z = $("comp-zones");
+    if (!z) return;
+    z.hidden = !compBlocks();
+    if (z.hidden) return;
+    const names = compNames();
+    ["L", "R"].forEach(k => {
+        const el = z.querySelector(".cz-" + k);
+        const mine = compZone === k;
+        el.classList.toggle("mine", mine);
+        el.classList.toggle("theirs", !mine);
+        el.querySelector(".cz-tag").textContent = (mine ? "You" : names[k]);
+    });
+}
+function buildCompUI() {
+    if (!$("comp-hud")) {
+        const h = mk("div"); h.id = "comp-hud"; h.hidden = true;
+        h.innerHTML = '<span class="ch-cat"></span><span class="ch-time"></span><span class="ch-side"></span>';
+        document.body.appendChild(h);
+    }
+    if (!$("comp-count")) {
+        const c = mk("div"); c.id = "comp-count"; c.hidden = true;
+        c.innerHTML = '<div class="cc2-label">YOUR TOPIC</div><div class="cc2-cat"></div><div class="cc2-num"></div><div class="cc2-label">GET READY</div>';
+        document.body.appendChild(c);
+    }
+    if (!$("comp-invite-modal")) {
+        const m = mk("div"); m.id = "comp-invite-modal"; m.hidden = true;
+        m.innerHTML = '<div class="cim-box" role="dialog" aria-modal="true" aria-labelledby="cim-title">' +
+            '<h3 class="cim-title" id="cim-title">Duel Invitation</h3>' +
+            '<div class="cim-topic" id="cim-topic"></div>' +
+            '<p class="cim-desc">10 minutes on a split canvas (you draw on the right half). When time is up, the finished drawing is posted to the wall by the host as a shared piece.</p>' +
+            '<div class="cp-row">' +
+            '<button type="button" class="cp-btn danger" id="cim-decline">Decline</button>' +
+            '<button type="button" class="cp-btn primary" id="cim-accept">Join Duel</button>' +
+            '</div></div>';
+        document.body.appendChild(m);
+        $("cim-accept").onclick = () => compAcceptInvite();
+        $("cim-decline").onclick = () => compDeclineInvite();
+    }
+}
+function showInviteModal(show) {
+    const m = $("comp-invite-modal");
+    if (!m) return;
+    if (show) {
+        const t = $("cim-topic");
+        if (t) t.textContent = "Topic: \"" + compCat + "\"";
+    }
+    m.hidden = !show;
+}
+function hudPaint() {
+    const h = $("comp-hud");
+    if (!h) return;
+    h.hidden = !compBlocks();
+    if (h.hidden) return;
+    const left = compPhase === "running" ? Math.max(0, compEndAt - Date.now()) : compPhase === "ending" ? 0 : COMP_MS;
+    const s = Math.ceil(left / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, "0"), ss = String(s % 60).padStart(2, "0");
+    h.querySelector(".ch-cat").textContent = compCat;
+    h.querySelector(".ch-time").textContent = compPhase === "ending" ? "Time's up!" : mm + ":" + ss;
+    h.querySelector(".ch-side").textContent = compZone === "L" ? "Left half" : "Right half";
+    h.classList.toggle("hot", compPhase === "running" && left <= 60000);
+}
+
+/* ---------- flow ---------- */
+function beginInviteAsHost(cat) {
+    if (compPhase !== "idle" || !collabChannel) return;
+    compId = collabSelfKey + ":" + Date.now();
+    compCat = cat;
+    setPhase("invited");
+    renderComp();
+    const sendInvite = () => {
+        if (compPhase === "invited" && collabChannel) {
+            collabSend("comp-invite", { peerId: collabSelfKey, id: compId, cat: compCat });
+        }
+    };
+    sendInvite();
+    clearInterval(compInvitePulse);
+    compInvitePulse = setInterval(sendInvite, 3000);
+    clearTimeout(compInviteTimer);
+    compInviteTimer = setTimeout(() => {
+        if (compPhase === "invited") {
+            collabSend("comp-abort", { peerId: collabSelfKey, id: compId });
+            compEnd("Your teammate didn't accept in time");
+        }
+    }, 45000);
+}
+function compStartClick() {
+    if (!collabChannel || !collabIsHost) { showToast("Only the room host can start a competition"); return; }
+    if (compPhase !== "idle") return;
+    if (roomCount() < 2) { showToast("Wait for your teammate to join the room first"); return; }
+    const cat = compPreCat;
+    if (typeof askConsent === "function") {
+        askConsent("Start the competition?",
+            "Topic: \"" + cat + "\". Both artists get 10 minutes on a split canvas. The shared canvas is cleared and the finished drawing is posted to the wall automatically.",
+            () => beginInviteAsHost(cat),
+            { okLabel: "Send invite" });
+    } else {
+        beginInviteAsHost(cat);
+    }
+}
+function compReroll() {
+    if (compPhase !== "idle") return;
+    compPreCat = pickCat(compPreCat);
+    haptic(8);
+    renderComp();
+}
+function compCancelClick() {
+    if (!collabIsHost || compPhase === "idle") return;
+    const doCancel = () => {
+        if (compPhase === "idle") return;
+        collabSend("comp-abort", { peerId: collabSelfKey, id: compId });
+        compEnd("Competition cancelled");
+    };
+    if (typeof askConsent === "function") {
+        askConsent("Cancel the competition?", "Nothing will be posted and both canvases unlock.", doCancel, { danger: true, okLabel: "Cancel it" });
+    } else {
+        doCancel();
+    }
+}
+function compAcceptInvite() {
+    if (compPhase !== "invited" || !compId || !collabChannel) return;
+    showInviteModal(false);
+    collabSend("comp-accept", { peerId: collabSelfKey, id: compId });
+    showToast("Accepted! Waiting for host to start\u2026");
+    renderComp();
+}
+function compDeclineInvite() {
+    if (compPhase !== "invited" || !compId) return;
+    const id = compId;
+    showInviteModal(false);
+    if (collabChannel) collabSend("comp-decline", { peerId: collabSelfKey, id });
+    compEnd("You declined the duel");
+}
+window.compAcceptInvite = compAcceptInvite;
+window.compDeclineInvite = compDeclineInvite;
+
+function compRecvInvite(p) {
+    if (!collabChannel || collabIsHost || !p || p.peerId === collabSelfKey || typeof p.id !== "string") return;
+    if (compPhase === "invited" && compId === p.id) return;
+    if (compPhase !== "idle") return;
+    compId = p.id;
+    compCat = String(p.cat || "").slice(0, 80);
+    setPhase("invited");
+    renderComp();
+    haptic(25);
+    showToast("Duel invite received!");
+    clearTimeout(compInviteTimer);
+    const id = p.id;
+    compInviteTimer = setTimeout(() => {
+        if (compPhase === "invited" && compId === id) {
+            showInviteModal(false);
+            compEnd("Duel invite expired");
+        }
+    }, 45000);
+    showInviteModal(true);
+}
+function compRecvDecline(p) {
+    if (!collabChannel || !collabIsHost || compPhase !== "invited" || !p || p.id !== compId || p.peerId === collabSelfKey) return;
+    compEnd("Your teammate declined the duel");
+}
+function compClearSharedLocal() {
+    const l = layers.find(x => x.id === collabSharedLayerId && x.type === "draw");
+    if (l) { l.strokes = []; l.redoStack = []; }
+    collabSeenStrokeIds.clear();
+    redrawStudio(); updateHistoryUI(); renderLayersPanel();
+}
+function compRecvAccept(p) {
+    if (!collabChannel || !collabIsHost || compPhase !== "invited" || !p || p.id !== compId || p.peerId === collabSelfKey) return;
+    clearTimeout(compInviteTimer);
+    clearInterval(compInvitePulse);
+    clearCanvas(true);
+    setPaper("#ffffff", true);
+    collabSend("comp-go", { peerId: collabSelfKey, id: compId, cat: compCat });
+    compBeginLocal("L");
+}
+function compRecvGo(p) {
+    if (!collabChannel || !collabIsHost || !p || p.id !== compId || p.peerId === collabSelfKey) return;
+    if (compPhase !== "invited" && compPhase !== "idle") return;
+    clearTimeout(compInviteTimer);
+    showInviteModal(false);
+    if (p.cat) compCat = String(p.cat).slice(0, 80);
+    compClearSharedLocal();
+    setPaper("#ffffff", true);
+    compBeginLocal("R");
+}
+function compBeginLocal(zone) {
+    let g = 0;
+    while (symmetryMode !== "none" && g++ < 4) cycleSymmetry();
+    setTool("brush");
+    selectShape(null);
+    resetStudioZoom();
+    compZone = zone;
+    setPhase("countdown");
+    switchView("draw");
+    setDrawTab("style");
+    renderComp();
+    compCountdown(compId);
+}
+async function compCountdown(runId) {
+    const box = $("comp-count");
+    const num = box.querySelector(".cc2-num");
+    box.querySelector(".cc2-cat").textContent = compCat;
+    box.hidden = false;
+    for (let n = 5; n >= 1; n--) {
+        if (compId !== runId || compPhase !== "countdown") { box.hidden = true; return; }
+        num.textContent = String(n);
+        num.classList.remove("pop"); void num.offsetWidth; num.classList.add("pop");
+        haptic(10);
+        await sleep(1000);
+    }
+    if (compId !== runId || compPhase !== "countdown") { box.hidden = true; return; }
+    num.textContent = "GO!";
+    haptic(30);
+    await sleep(650);
+    box.hidden = true;
+    if (compId !== runId || compPhase !== "countdown") return;
+    compEndAt = Date.now() + COMP_MS;
+    setPhase("running");
+    renderComp();
+}
+function compFinish() {
+    if (compPhase !== "running") return;
+    setPhase("ending");
+    showToast("Time's up!");
+    haptic(40);
+    renderComp();
+    if (collabIsHost) setTimeout(compHostPost, 3000);
+    else {
+        clearTimeout(compGuestTimer);
+        compGuestTimer = setTimeout(() => { if (compPhase === "ending") compEnd("The host didn't finish posting"); }, 25000);
+    }
+}
+async function compHostPost() {
+    if (compPhase !== "ending" || !collabIsHost) return;
+    const input = $("author-input");
+    const prev = input ? input.value : "";
+    const id = compId;
+    try {
+        if (getAllFlattenedStrokes(false).length === 0) {
+            collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+            showToast("Nobody drew anything, so nothing was posted");
+            return;
+        }
+        const nm = compNames();
+        if (input) input.value = (nm.L + " \u00D7 " + nm.R).slice(0, 60);
+        const anon = $("post-anonymous"); if (anon) anon.checked = false;
+        compPosting = true;
+        await submitToWallCore();
+        collabSend("comp-posted", { peerId: collabSelfKey, id, ok: true });
+    } catch (e) {
+        console.error("Competition auto-post failed.", e);
+        collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+        showToast("Couldn't post the competition drawing");
+    } finally {
+        compPosting = false;
+        if (input) input.value = prev;
+        compEnd();
+    }
+}
+function compRecvPosted(p) {
+    if (!collabChannel || collabIsHost || !p || p.peerId === collabSelfKey || compPhase === "idle") return;
+    const ok = !!p.ok;
+    compEnd();
+    if (ok) { switchView("wall"); showToast("Your shared drawing was posted to the wall!"); }
+    else showToast("Competition over. Nothing was posted.");
+}
+function compRecvAbort(p) {
+    if (!collabChannel || collabIsHost || !p || p.peerId === collabSelfKey || compPhase === "idle") return;
+    compEnd("The host cancelled the competition");
+}
+function compEnd(msg) {
+    clearTimeout(compInviteTimer); clearInterval(compInvitePulse); clearTimeout(compGuestTimer);
+    showInviteModal(false);
+    compZone = null; compId = "";
+    const box = $("comp-count"); if (box) box.hidden = true;
+    setPhase("idle");
+    renderComp();
+    if (msg) showToast(msg);
+}
+
+/* ---------- Compete tab (with trophy icon) ---------- */
+function buildCompTab() {
+    const teamPane = $("pane-team");
+    const tabs = document.querySelector(".sheet-tabs");
+    if (!teamPane || !tabs || $("pane-compete")) return;
+    const teamTab = document.querySelector('.sheet-tab[data-pane="team"]');
+    const tab = teamTab ? teamTab.cloneNode(false) : mk("button", "sheet-tab");
+    tab.removeAttribute("id");
+    tab.type = "button";
+    tab.dataset.pane = "compete";
+    tab.classList.remove("active");
+    tab.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg><span>Compete</span>';
+    tab.setAttribute("onclick", "setDrawTab('compete')");
+    if (teamTab) teamTab.after(tab); else tabs.appendChild(tab);
+    const pane = mk("div", teamPane.className);
+    pane.id = "pane-compete";
+    pane.classList.remove("active");
+    teamPane.after(pane);
+}
+function renderComp() {
+    const pane = $("pane-compete");
+    if (!pane) return;
+    const inRoom = !!collabChannel, host = !!collabIsHost, n = roomCount();
+    const hero = '<div class="cp-hero"><span class="cp-hero-ico" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg></span><div><strong>Duel mode</strong><small>10 minutes \u00B7 split canvas \u00B7 random topic</small></div></div>';
+    const rules = '<div class="cp-card"><div class="cp-label">Rules</div><ul class="cp-rules">' +
+        '<li>Both artists draw the same random topic.</li>' +
+        '<li>5-second countdown, then 10 minutes on the clock.</li>' +
+        '<li>Canvas is split in half: host on the left, guest on the right.</li>' +
+        '<li>Brush, eraser and picker only (no fill, shapes, text, layers or tracing).</li>' +
+        '<li>Finished canvas posts to the wall automatically when time runs out.</li></ul></div>';
+    let body = "";
+    if (!inRoom) {
+        body = '<div class="cp-card"><div class="cp-label">Step 1</div><p class="cp-note" style="margin:6px 0 10px">A duel needs two artists. Start a Team room and let a friend join with the invite QR or link.</p>' +
+            '<div class="cp-row"><button type="button" class="cp-btn primary" onclick="setDrawTab(\'team\')">Go to Team</button></div></div>';
+    } else if (compPhase === "idle") {
+        if (host) {
+            body = '<div class="cp-card"><div class="cp-label">Random topic</div><div class="cp-cat">' + esc(compPreCat) + '</div>' +
+                '<div class="cp-row"><button type="button" class="cp-btn" onclick="compReroll()">Reroll</button>' +
+                '<button type="button" class="cp-btn primary" onclick="compStartClick()"' + (n < 2 ? " disabled" : "") + '>Start duel</button></div>' +
+                '<p class="cp-note" style="margin-top:8px">' + (n < 2 ? "Waiting for your teammate to join the room\u2026" : "Both artists are here. Ready when you are.") + '</p></div>';
+        } else {
+            body = '<div class="cp-card"><div class="cp-label">Waiting for host</div><p class="cp-note" style="margin-top:6px">When the host starts a duel you will get an invite pop-up to join. Nothing is posted without your confirmation.</p></div>';
+        }
+    } else if (compPhase === "invited") {
+        if (host) {
+            body = '<div class="cp-card"><div class="cp-label">Topic</div><div class="cp-cat">' + esc(compCat) + '</div><p class="cp-note">Waiting for your teammate to accept\u2026</p>' +
+                '<div class="cp-row" style="margin-top:10px"><button type="button" class="cp-btn danger" onclick="compCancelClick()">Cancel</button></div></div>';
+        } else {
+            body = '<div class="cp-card"><div class="cp-label">Duel invite</div><div class="cp-cat">' + esc(compCat) + '</div>' +
+                '<p class="cp-note">You draw on the right half for 10 minutes. Ready?</p>' +
+                '<div class="cp-row" style="margin-top:10px">' +
+                '<button type="button" class="cp-btn danger" onclick="compDeclineInvite()">Decline</button>' +
+                '<button type="button" class="cp-btn primary" onclick="compAcceptInvite()">Join Duel</button></div></div>';
+        }
+    } else {
+        const phaseTxt = compPhase === "countdown" ? "Get ready\u2026" : compPhase === "running" ? "Competition in progress" : "Time's up. Posting to the wall\u2026";
+        body = '<div class="cp-card"><div class="cp-label">' + phaseTxt + '</div><div class="cp-cat">' + esc(compCat) + '</div>' +
+            '<p class="cp-note">You draw on the <b>' + (compZone === "L" ? "left" : "right") + "</b> half. The timer is at the top of the screen.</p>" +
+            (host && compPhase !== "ending" ? '<div class="cp-row" style="margin-top:10px"><button type="button" class="cp-btn danger" onclick="compCancelClick()">Cancel duel</button></div>' : "") + '</div>';
+    }
+    pane.innerHTML = '<div class="cp-wrap">' + hero + body + rules + '</div>';
+}
+window.compStartClick = compStartClick;
+window.compReroll = compReroll;
+window.compCancelClick = compCancelClick;
+
+/* ======================================================================
+6. HIDDEN FEATURE: MULTI-LAYER COPY & PASTE StrokesJSON (Ctrl+V + 5-Tap)
+====================================================================== */
+function sanitizeStrokeList(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    return rawList.filter(st => st && typeof st === "object" && Array.isArray(st.p) && st.p.length > 0).map(st => {
+        const clone = Object.assign({}, st);
+        clone.p = st.p.filter(pt => Array.isArray(pt) && pt.length >= 2 && Number.isFinite(Number(pt[0])) && Number.isFinite(Number(pt[1])))
+            .map(pt => pt.length > 2 ? [Number(pt[0]), Number(pt[1]), Number(pt[2])] : [Number(pt[0]), Number(pt[1])]);
+        if (!clone.p.length) return null;
+        if (typeof clone.c !== "string" && clone.tool !== "eraser" && clone.t !== "eraser") clone.c = "#0f172a";
+        if (!Number.isFinite(Number(clone.s))) clone.s = 6;
+        delete clone.__collabId;
+        return clone;
+    }).filter(Boolean);
+}
+
+function parseStrokesJsonPayload(rawText) {
+    if (!rawText || typeof rawText !== "string") return null;
+    const trimmed = rawText.trim();
+    if (!trimmed || (trimmed[0] !== "[" && trimmed[0] !== "{")) return null;
+    let parsed;
+    try { parsed = JSON.parse(trimmed); } catch (e) { return null; }
+
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray(parsed.layers)) {
+        const layerSpecs = parsed.layers
+            .filter(l => l && typeof l === "object" && Array.isArray(l.strokes))
+            .map((l, idx) => ({
+                name: typeof l.name === "string" && l.name.trim() ? l.name.trim().slice(0, 40) : ("Layer " + (idx + 1)),
+                visible: l.visible !== false,
+                opacity: Number.isFinite(Number(l.opacity)) ? Math.max(0, Math.min(1, Number(l.opacity))) : 1,
+                strokes: sanitizeStrokeList(l.strokes)
+            }))
+            .filter(l => l.strokes.length > 0);
+        if (layerSpecs.length > 0) {
+            const totalStrokes = layerSpecs.reduce((n, l) => n + l.strokes.length, 0);
+            return { multiLayer: true, layers: layerSpecs, totalStrokes };
+        }
+    }
+
+    let arr = null;
+    if (Array.isArray(parsed)) {
+        arr = parsed;
+    } else if (parsed && typeof parsed === "object") {
+        const candidate = parsed.strokes ?? parsed.strokesJson ?? parsed.strokes_json ?? parsed.data;
+        if (typeof candidate === "string") {
+            try { arr = JSON.parse(candidate); } catch (e) { return null; }
+        } else if (Array.isArray(candidate)) {
+            arr = candidate;
+        }
+    }
+    const valid = sanitizeStrokeList(arr);
+    if (!valid.length) return null;
+    return { multiLayer: false, strokes: valid, totalStrokes: valid.length };
+}
+
+function getSerializedStrokesJson() {
+    if (typeof layers !== "undefined" && Array.isArray(layers)) {
+        const drawLayers = layers.filter(l => l && l.type === "draw");
+        const populated = drawLayers.filter(l => Array.isArray(l.strokes) && l.strokes.length > 0);
+        if (!populated.length) return "[]";
+
+        const hasCustomMeta = drawLayers.length > 1 || populated.some(l =>
+            (l.name && !/^Layer\s*1$/i.test(l.name.trim())) ||
+            l.visible === false ||
+            (Number.isFinite(l.opacity) && l.opacity < 1)
+        );
+        if (hasCustomMeta) {
+            const exportedLayers = drawLayers.map((l, idx) => ({
+                name: typeof l.name === "string" && l.name.trim() ? l.name.trim() : ("Layer " + (idx + 1)),
+                visible: l.visible !== false,
+                opacity: Number.isFinite(Number(l.opacity)) ? Number(l.opacity) : 1,
+                strokes: sanitizeStrokeList(l.strokes || [])
+            })).filter(l => l.strokes.length > 0);
+            return JSON.stringify({ version: 2, layers: exportedLayers });
+        }
+        return JSON.stringify(sanitizeStrokeList(populated[0].strokes));
+    }
+    if (typeof getAllFlattenedStrokes === "function") {
+        return JSON.stringify(sanitizeStrokeList(getAllFlattenedStrokes(false) || []));
+    }
+    return "[]";
+}
+
+async function copyStrokesToClipboard() {
+    const json = getSerializedStrokesJson();
+    if (!json || json === "[]") {
+        showToast("No strokes on canvas to copy");
+        return false;
+    }
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+            await navigator.clipboard.writeText(json);
+            copied = true;
+        } catch (e) {}
+    }
+    if (!copied) {
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = json;
+            ta.setAttribute("readonly", "");
+            ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+            document.body.appendChild(ta);
+            ta.select();
+            ta.setSelectionRange(0, json.length);
+            copied = document.execCommand("copy");
+            ta.remove();
+        } catch (e) {}
+    }
+    if (copied) {
+        const parsed = JSON.parse(json);
+        const isMulti = parsed && !Array.isArray(parsed) && Array.isArray(parsed.layers);
+        const count = isMulti
+            ? parsed.layers.reduce((n, l) => n + (l.strokes ? l.strokes.length : 0), 0)
+            : parsed.length;
+        haptic(14);
+        showToast(
+            isMulti
+                ? ("Copied " + count + " strokes across " + parsed.layers.length + " layers")
+                : ("Copied " + count + " strokes as StrokesJSON")
+        );
+    } else {
+        showToast("Couldn't copy StrokesJSON to clipboard");
+    }
+    return copied;
+}
+
+function applyImportedStrokes(payload) {
+    if (layersLocked()) {
+        showToast("Cannot import StrokesJSON during a shared room or duel");
+        return;
+    }
+    if (typeof layers === "undefined" || !Array.isArray(layers) || !layers.length) {
+        showToast("Canvas layers not ready");
+        return;
+    }
+
+    const loadNow = (replaceExisting) => {
+        if (payload.multiLayer) {
+            if (replaceExisting) {
+                layers.forEach(l => {
+                    if (l.type === "draw") { l.strokes = []; l.redoStack = []; }
+                });
+            }
+            const availablePool = layers.filter(l => l.type === "draw" && !l.locked && (!l.strokes || l.strokes.length === 0));
+            const assignedLayers = [];
+
+            payload.layers.forEach((spec, idx) => {
+                let target = availablePool.shift() || null;
+                if (!target && typeof addDrawLayer === "function") {
+                    const beforeIds = new Set(layers.map(l => l.id));
+                    addDrawLayer();
+                    target = layers.find(l => l.type === "draw" && !beforeIds.has(l.id)) || null;
+                }
+                if (!target) {
+                    const unlocked = layers.filter(l => l.type === "draw" && !l.locked);
+                    target = unlocked[unlocked.length - 1] || layers.find(l => l.type === "draw");
+                }
+                if (!target) return;
+
+                if (typeof target.name === "string" || "name" in target) target.name = spec.name;
+                if ("visible" in target) target.visible = spec.visible;
+                if ("opacity" in target && Number.isFinite(spec.opacity)) target.opacity = spec.opacity;
+                if (!Array.isArray(target.strokes)) target.strokes = [];
+                target.strokes.push(...spec.strokes);
+                target.redoStack = [];
+                assignedLayers.push(target);
+            });
+
+            if (assignedLayers.length > 1) {
+                const assignedSet = new Set(assignedLayers);
+                const firstIdx = layers.findIndex(l => assignedSet.has(l));
+                if (firstIdx !== -1) {
+                    const remaining = layers.filter(l => !assignedSet.has(l));
+                    remaining.splice(firstIdx, 0, ...assignedLayers);
+                    layers.splice(0, layers.length, ...remaining);
+                }
+            }
+            if (assignedLayers.length > 0 && typeof activeLayerId !== "undefined") {
+                const topVisible = [...assignedLayers].reverse().find(l => l.visible !== false) || assignedLayers[assignedLayers.length - 1];
+                if (topVisible) activeLayerId = topVisible.id;
+            }
+        } else {
+            let targetLayer = (typeof activeLayerId !== "undefined")
+                ? layers.find(l => l.id === activeLayerId && l.type === "draw" && !l.locked)
+                : null;
+            if (!targetLayer) targetLayer = layers.find(l => l.type === "draw" && !l.locked);
+            if (!targetLayer) {
+                showToast("Unlock a drawing layer first");
+                return;
+            }
+            if (replaceExisting) {
+                layers.forEach(l => {
+                    if (l.type === "draw") { l.strokes = []; l.redoStack = []; }
+                });
+            }
+            targetLayer.visible = true;
+            targetLayer.strokes.push(...payload.strokes);
+            targetLayer.redoStack = [];
+        }
+
+        if (typeof switchView === "function") switchView("draw");
+        if (typeof redrawStudio === "function") redrawStudio();
+        if (typeof updateHistoryUI === "function") updateHistoryUI();
+        if (typeof renderLayersPanel === "function") renderLayersPanel();
+        if (typeof refreshSizeUI === "function") refreshSizeUI();
+        if (typeof scheduleDraftSave === "function") scheduleDraftSave();
+        haptic(14);
+        showToast(
+            payload.multiLayer
+                ? ("Loaded " + payload.totalStrokes + " strokes across " + payload.layers.length + " layers")
+                : ("Loaded " + payload.totalStrokes + " strokes from StrokesJSON")
+        );
+    };
+
+    const existingCount = typeof getAllFlattenedStrokes === "function"
+        ? getAllFlattenedStrokes(false).length
+        : layers.reduce((n, l) => n + (l && l.type === "draw" && Array.isArray(l.strokes) ? l.strokes.length : 0), 0);
+
+    if (existingCount > 0 && typeof askConsent === "function") {
+        askConsent(
+            payload.multiLayer
+                ? ("Load " + payload.layers.length + " layers (" + payload.totalStrokes + " strokes)?")
+                : ("Load " + payload.totalStrokes + " strokes from JSON?"),
+            "Replace your current drawing on the canvas so you can edit the pasted StrokesJSON.",
+            () => loadNow(true),
+            { okLabel: "Replace canvas" }
+        );
+    } else {
+        loadNow(false);
+    }
+}
+
+async function importStrokesFromClipboard() {
+    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
+        showToast("Clipboard access unavailable here");
+        return;
+    }
+    try {
+        const text = await navigator.clipboard.readText();
+        const payload = parseStrokesJsonPayload(text);
+        if (!payload) {
+            showToast("Clipboard does not contain valid StrokesJSON");
+            return;
+        }
+        applyImportedStrokes(payload);
+    } catch (err) {
+        showToast("Allow clipboard permission to paste StrokesJSON");
+    }
+}
+
+function bindStrokesJsonPaste() {
+    if (window.__artStrokesPasteBound) return;
+    window.__artStrokesPasteBound = true;
+
+    document.addEventListener("paste", e => {
+        const ae = document.activeElement;
+        if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return;
+        const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+        const payload = parseStrokesJsonPayload(text);
+        if (!payload) return;
+        e.preventDefault();
+        safe(() => applyImportedStrokes(payload));
+    });
+
+    let pasteTaps = 0, pasteTimer = 0;
+    let copyTaps = 0, copyTimer = 0;
+
+    document.addEventListener("click", e => {
+        const pill = e.target && e.target.closest("#ps-stats-pill, #studio-stats");
+        if (pill) {
+            pasteTaps++;
+            clearTimeout(pasteTimer);
+            pasteTimer = setTimeout(() => { pasteTaps = 0; }, 1800);
+            if (pasteTaps >= 5) {
+                pasteTaps = 0;
+                clearTimeout(pasteTimer);
+                importStrokesFromClipboard();
+            }
+            return;
+        }
+
+        const destHead = e.target && e.target.closest("#ps-dest-card .ps-card-head");
+        if (destHead) {
+            copyTaps++;
+            clearTimeout(copyTimer);
+            copyTimer = setTimeout(() => { copyTaps = 0; }, 1800);
+            if (copyTaps >= 5) {
+                copyTaps = 0;
+                clearTimeout(copyTimer);
+                copyStrokesToClipboard();
+            }
+        }
+    });
+}
+window.copyStrokesJson = copyStrokesToClipboard;
+window.loadStrokesJson = raw => {
+    const payload = typeof raw === "string" ? parseStrokesJsonPayload(raw) : parseStrokesJsonPayload(JSON.stringify(raw));
+    if (payload) applyImportedStrokes(payload);
+    else showToast("Invalid StrokesJSON format");
+};
+
+/* ======================================================================
+7. TABLET & LAPTOP WHEEL / TRACKPAD SCROLL + MOUSE DRAG PANNING
+====================================================================== */
+function bindTabletLaptopScroll() {
+    if (window.__artDesktopScrollBound) return;
+    window.__artDesktopScrollBound = true;
+
+    const wheelPx = (e, refSize) => {
+        const scale = e.deltaMode === 1 ? 18 : e.deltaMode === 2 ? (refSize || 400) : 1;
+        return { dx: (e.deltaX || 0) * scale, dy: (e.deltaY || 0) * scale };
+    };
+
+    document.addEventListener("wheel", e => {
+        const target = e.target instanceof Element ? e.target : null;
+        if (!target) return;
+
+        const tablist = target.closest('.sheet-tabs, [role="tablist"]');
+        if (tablist) {
+            const { dx, dy } = wheelPx(e, tablist.clientWidth);
+            const delta = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+            if (delta !== 0 && tablist.scrollWidth > tablist.clientWidth) {
+                e.preventDefault();
+                tablist.scrollLeft += delta;
+            }
+            return;
+        }
+
+        const frame = target.closest("#canvas-frame");
+        if (frame && compPhase !== "countdown" && compPhase !== "ending") {
+            e.preventDefault();
+            const { dx, dy } = wheelPx(e, frame.clientHeight);
+
+            if (e.ctrlKey || e.metaKey) {
+                const prevScale = studioScale || 1;
+                const factor = Math.exp(-dy * 0.0025);
+                const nextScale = Math.max(0.5, Math.min(6, prevScale * factor));
+                if (Math.abs(nextScale - prevScale) > 0.0005) {
+                    const rect = frame.getBoundingClientRect();
+                    const cx = e.clientX - (rect.left + rect.width / 2);
+                    const cy = e.clientY - (rect.top + rect.height / 2);
+                    const ratio = nextScale / prevScale;
+                    studioPanX = cx - (cx - (studioPanX || 0)) * ratio;
+                    studioPanY = cy - (cy - (studioPanY || 0)) * ratio;
+                    studioScale = nextScale;
+                    if (typeof applyStudioTransform === "function") applyStudioTransform();
+                }
+                return;
+            }
+
+            if (e.shiftKey && dx === 0) {
+                studioPanX = (studioPanX || 0) - dy;
+            } else {
+                studioPanX = (studioPanX || 0) - dx;
+                studioPanY = (studioPanY || 0) - dy;
+            }
+            if (typeof applyStudioTransform === "function") applyStudioTransform();
+        }
+    }, { passive: false, capture: true });
+
+    let spaceDown = false, dragPan = null;
+    const isTypingTarget = el => el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable);
+    const syncPanCursor = () => {
+        const frame = $("canvas-frame");
+        if (!frame) return;
+        frame.classList.toggle("pan-ready", spaceDown && !dragPan);
+        frame.classList.toggle("is-panning", !!dragPan);
+    };
+
+    document.addEventListener("keydown", e => {
+        if (e.code === "Space" && !isTypingTarget(document.activeElement)) {
+            const frame = $("canvas-frame");
+            if (frame && frame.offsetParent !== null && compPhase !== "countdown" && compPhase !== "ending") {
+                e.preventDefault();
+                if (!spaceDown) { spaceDown = true; syncPanCursor(); }
+            }
+        }
+    }, { capture: true });
+
+    document.addEventListener("keyup", e => {
+        if (e.code === "Space" && spaceDown) {
+            spaceDown = false;
+            syncPanCursor();
+        }
+    }, { capture: true });
+
+    window.addEventListener("blur", () => {
+        spaceDown = false;
+        dragPan = null;
+        syncPanCursor();
+    });
+
+    document.addEventListener("pointerdown", e => {
+        const target = e.target instanceof Element ? e.target : null;
+        const frame = target ? target.closest("#canvas-frame") : null;
+        if (!frame || target.closest("#view-reset-btn")) return;
+        if (compPhase === "countdown" || compPhase === "ending") return;
+
+        const isMiddle = e.button === 1;
+        const isSpaceLeft = spaceDown && e.button === 0;
+        if (!isMiddle && !isSpaceLeft) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        dragPan = {
+            id: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            origPanX: studioPanX || 0,
+            origPanY: studioPanY || 0
+        };
+        try { frame.setPointerCapture(e.pointerId); } catch (err) {}
+        syncPanCursor();
+    }, { capture: true });
+
+    document.addEventListener("pointermove", e => {
+        if (!dragPan || e.pointerId !== dragPan.id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        studioPanX = dragPan.origPanX + (e.clientX - dragPan.startX);
+        studioPanY = dragPan.origPanY + (e.clientY - dragPan.startY);
+        if (typeof applyStudioTransform === "function") applyStudioTransform();
+    }, { capture: true });
+
+    const stopDragPan = e => {
+        if (!dragPan || e.pointerId !== dragPan.id) return;
+        e.stopPropagation();
+        const frame = $("canvas-frame");
+        if (frame) { try { frame.releasePointerCapture(e.pointerId); } catch (err) {} }
+        dragPan = null;
+        syncPanCursor();
+    };
+    document.addEventListener("pointerup", stopDragPan, { capture: true });
+    document.addEventListener("pointercancel", stopDragPan, { capture: true });
+    document.addEventListener("auxclick", e => {
+        if (e.button === 1 && e.target instanceof Element && e.target.closest("#canvas-frame")) e.preventDefault();
+    }, { capture: true });
+}
+
+/* ======================================================================
+8. DID YOU KNOW / ROTATING TIPS BELOW SHEET (60s interval + dismiss)
+====================================================================== */
+const STUDIO_TIPS = [
+    "Pinch with two fingers on the canvas to zoom, rotate, and pan freely.",
+    "Raise Stabilizer in Style settings for smoother linework and clean curves.",
+    "Use the Trace tab to load a reference photo and adjust its opacity or grayscale.",
+    "Organize sketch, ink, and color on separate layers in the Layers tab.",
+    "Tap the '+' color circle to save custom palette swatches for quick reuse.",
+    "Use the Picker tool to sample any color directly from your drawing.",
+    "On laptop or mouse, hold Spacebar + drag or middle-click drag to pan the canvas.",
+    "Scroll the mouse wheel over the Style/Trace tab bar to slide tabs horizontally.",
+    "Open the Team tab to draw live with a friend or challenge them to a 10-minute Duel.",
+    "Tap Reset view in the top-left corner of the canvas to snap back to 100% zoom."
+];
+let tipIndex = Math.floor(Math.random() * STUDIO_TIPS.length);
+let tipInterval = 0;
+
+function showNextStudioTip(step = 1) {
+    const txt = $("atc-text");
+    if (!txt) return;
+    tipIndex = (tipIndex + step + STUDIO_TIPS.length) % STUDIO_TIPS.length;
+    txt.classList.add("fade");
+    setTimeout(() => {
+        if ($("atc-text")) {
+            $("atc-text").textContent = STUDIO_TIPS[tipIndex];
+            $("atc-text").classList.remove("fade");
+        }
+    }, 150);
+}
+
+function findTipsAnchor() {
+    const stylePane = $("pane-style");
+    const tabs = document.querySelector(".sheet-tabs");
+    // 1. Prefer the inner sheet container that holds both .sheet-tabs and #pane-style
+    if (tabs && stylePane) {
+        let p = tabs.parentElement;
+        while (p && p !== document.body) {
+            if (p.contains(stylePane)) {
+                // If p is the outer studio grid (contains #canvas-frame), attach inside the tabs/panes wrapper instead
+                const frame = $("canvas-frame");
+                if (frame && p.contains(frame)) {
+                    const lastPane = stylePane.parentElement ? stylePane.parentElement.lastElementChild : stylePane;
+                    return { mode: "after", el: lastPane };
+                }
+                return { mode: "append", el: p };
+            }
+            p = p.parentElement;
+        }
+    }
+    const sheet = $("sheet") || $("studio-sheet");
+    if (sheet) return { mode: "append", el: sheet };
+    return null;
+}
+
+function buildDidYouKnowCard() {
+    if ($("art-tips-card") || window.__artTipsDismissed) return;
+    const anchor = findTipsAnchor();
+    if (!anchor || !anchor.el) return;
+
+    const card = mk("div");
+    card.id = "art-tips-card";
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-label", "Did you know tips");
+    card.innerHTML =
+        '<span class="atc-ico" aria-hidden="true">' +
+            '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/>' +
+                '<path d="M9 18h6"/><path d="M10 22h4"/>' +
+            '</svg>' +
+        '</span>' +
+        '<div class="atc-body" id="atc-body" title="Tap for next tip">' +
+            '<span class="atc-kicker">Did you know?</span>' +
+            '<p class="atc-text" id="atc-text"></p>' +
+        '</div>' +
+        '<button type="button" class="atc-close" id="atc-close" aria-label="Dismiss tip" title="Dismiss tip">' +
+            '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+                '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>' +
+            '</svg>' +
+        '</button>';
+
+    if (anchor.mode === "after") anchor.el.after(card);
+    else anchor.el.appendChild(card);
+
+    $("atc-text").textContent = STUDIO_TIPS[tipIndex];
+
+    $("atc-body").addEventListener("click", () => {
+        showNextStudioTip(1);
+        clearInterval(tipInterval);
+        tipInterval = setInterval(() => showNextStudioTip(1), 60000);
+    });
+
+    $("atc-close").addEventListener("click", e => {
+        e.stopPropagation();
+        window.__artTipsDismissed = true;
+        clearInterval(tipInterval);
+        card.remove();
+    });
+
+    clearInterval(tipInterval);
+    tipInterval = setInterval(() => showNextStudioTip(1), 60000);
+}
+
+/* ======================================================================
+9. NATIVE APK BRIDGE INTEGRATION (Stylus, WakeLock, Share, Deep Links, Draft Backup)
+====================================================================== */
+function hasAndroidBridge(fn) {
+    return typeof window.Android === "object" && window.Android !== null && typeof window.Android[fn] === "function";
+}
+
+function initNativeApkFeatures() {
+    if (window.__artNativeBridgeBound) return;
+    window.__artNativeBridgeBound = true;
+
+    let lastWakeState = null;
+    const syncWakeLock = () => {
+        const drawPane = $("view-draw") || $("studio-view") || $("canvas-frame");
+        const inDraw = !!(drawPane && drawPane.offsetParent !== null);
+        if (inDraw !== lastWakeState) {
+            lastWakeState = inDraw;
+            if (hasAndroidBridge("setKeepScreenOn")) {
+                safe(() => window.Android.setKeepScreenOn(inDraw));
+            }
+        }
+    };
+    setInterval(syncWakeLock, 1200);
+    syncWakeLock();
+
+    let stylusActiveUntil = 0;
+    window.__onNativeStylusEvent = (pressure, isStylus) => {
+        if (isStylus) stylusActiveUntil = Date.now() + 900;
+        window.__nativeStylusPressure = Number.isFinite(pressure) && pressure > 0 ? pressure : 0.5;
+    };
+
+    const frame = $("canvas-frame");
+    if (frame) {
+        ["pointerdown", "pointermove", "touchstart", "touchmove"].forEach(ev => {
+            frame.addEventListener(ev, e => {
+                if (e.pointerType === "pen") {
+                    stylusActiveUntil = Date.now() + 900;
+                    return;
+                }
+                const isSingleTouch = (e.pointerType === "touch" && e.isPrimary) || (e.touches && e.touches.length === 1);
+                if (isSingleTouch && Date.now() < stylusActiveUntil) {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                }
+            }, { capture: true, passive: false });
+        });
+    }
+
+    window.__nativeVolumeUndo = () => {
+        if (typeof undoStroke === "function") safe(() => undoStroke());
+    };
+    window.__nativeVolumeRedo = () => {
+        if (typeof redoStroke === "function") safe(() => redoStroke());
+    };
+
+    window.shareCanvasToAndroid = (caption) => {
+        if (!hasAndroidBridge("shareImage")) {
+            showToast("Share sheet is available in the ARTcher Android app");
+            return false;
+        }
+        try {
+            const srcCanvas = $("studio-canvas") || document.querySelector("#canvas-stage canvas");
+            if (!srcCanvas) return false;
+            const dataUrl = srcCanvas.toDataURL("image/png");
+            const author = $("author-input") && $("author-input").value.trim() ? $("author-input").value.trim() : "ARTcher Artist";
+            const text = caption || ("Artwork by " + author + " on ARTcher Freedom Wall");
+            window.Android.shareImage(dataUrl, text);
+            return true;
+        } catch (e) {
+            console.error("Native share failed:", e);
+            return false;
+        }
+    };
+
+    const injectNativeShareBtn = () => {
+        if (!hasAndroidBridge("shareImage") || $("ps-native-share-btn")) return;
+        const pane = $("pane-post");
+        if (!pane) return;
+        const actionsRow = pane.querySelector(".sheet-actions, .post-actions");
+        if (!actionsRow) return;
+        const btn = mk("button", "cp-btn", "Share");
+        btn.id = "ps-native-share-btn";
+        btn.type = "button";
+        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg><span>Share</span>';
+        btn.addEventListener("click", () => window.shareCanvasToAndroid());
+        actionsRow.appendChild(btn);
+    };
+    setInterval(injectNativeShareBtn, 800);
+    injectNativeShareBtn();
+
+    if (typeof scheduleDraftSave === "function") {
+        hook("scheduleDraftSave", o => function () {
+            const res = o.apply(this, arguments);
+            if (hasAndroidBridge("saveNativeDraft")) {
+                clearTimeout(window.__nativeDraftTimer);
+                window.__nativeDraftTimer = setTimeout(() => {
+                    safe(() => {
+                        const json = getSerializedStrokesJson();
+                        if (json && json !== "[]") window.Android.saveNativeDraft(json);
+                    });
+                }, 1500);
+            }
+            return res;
+        });
+    }
+
+    setTimeout(() => {
+        if (!hasAndroidBridge("loadNativeDraft")) return;
+        safe(() => {
+            const existing = typeof getAllFlattenedStrokes === "function" ? getAllFlattenedStrokes(false).length : 0;
+            if (existing === 0) {
+                const backup = window.Android.loadNativeDraft();
+                if (backup && backup.length > 4) {
+                    const payload = parseStrokesJsonPayload(backup);
+                    if (payload) applyImportedStrokes(payload);
+                }
+            }
+        });
+    }, 1400);
+
+    window.__handleArtcherDeepLink = (urlStr) => {
+        safe(() => {
+            const u = new URL(urlStr, window.location.href);
+            if (u.searchParams.get("quickdraw") === "1") {
+                if (typeof switchView === "function") switchView("draw");
+                return;
+            }
+            const roomCode = u.searchParams.get("room");
+            if (roomCode) {
+                if (typeof switchView === "function") switchView("draw");
+                if (typeof setDrawTab === "function") setDrawTab("team");
+                const roomInput = document.querySelector('#pane-team input[type="text"]');
+                if (roomInput) {
+                    roomInput.value = roomCode.trim();
+                    roomInput.dispatchEvent(new Event("input", { bubbles: true }));
+                }
+                showToast("Room code loaded: " + roomCode.trim());
+            }
+            const eventCode = u.searchParams.get("event");
+            if (eventCode && typeof joinEventByCode === "function") {
+                joinEventByCode(eventCode.trim());
+            }
+        });
+    };
+    /* deep link boot call moved to ARTCHER_DEEPLINK_V1 */
+}
+
+/* ======================================================================
+   CHANNEL HOOK (extra realtime events for the drawing room)
+====================================================================== */
+function extraHandlers(ch) {
+    if (!ch || ch.__artPatchV5Bound) return;
+    ch.__artPatchV5Bound = true;
+    const on = (ev, fn) => ch.on("broadcast", { event: ev }, ({ payload }) => safe(() => fn(payload)));
+    on("ref-meta", refRecvMeta);
+    on("ref-chunk", refRecvChunk);
+    on("ref-request", refRecvRequest);
+    on("comp-invite", compRecvInvite);
+    on("comp-accept", compRecvAccept);
+    on("comp-decline", compRecvDecline);
+    on("comp-go", compRecvGo);
+    on("comp-abort", compRecvAbort);
+    on("comp-posted", compRecvPosted);
+}
+function hookChannel() {
+    const sb = window.sbClient;
+    if (sb && typeof sb.channel === "function" && !sb.__artPatchV5) {
+        const orig = sb.channel.bind(sb);
+        sb.channel = function (name, cfg) {
+            const ch = orig(name, cfg);
+            try { if (typeof name === "string" && name.indexOf("freedomwall-drawing-") === 0) extraHandlers(ch); } catch (e) { console.error(e); }
+            return ch;
+        };
+        sb.__artPatchV5 = true;
+    }
+    if (typeof collabChannel !== "undefined" && collabChannel) {
+        extraHandlers(collabChannel);
+    }
+}
+
+/* ======================================================================
+   TICK
+====================================================================== */
+function tick() {
+    safe(hookChannel);
+    safe(syncPostScopeDropdown);
+    safe(buildDidYouKnowCard);
+    safe(() => {
+        const sig = refSig();
+        if (!refInRoom()) refLast = sig;
+        else if (sig !== refLast && !refSendBusy) { refLast = sig; refBroadcast(); }
+        if (collabChannel && !collabIsHost && collabSyncReady && !refAsked && collabChannel.state === "joined") {
+            refAsked = true;
+            collabSend("ref-request", { peerId: collabSelfKey });
+        }
+        if (!collabChannel) refAsked = false;
+    });
+    safe(() => {
+        buildViewReset();
+        const b = $("view-reset-btn");
+        if (!b) return;
+        const rot = ((studioRotation % 360) + 360) % 360;
+        const zoomed = Math.abs((studioScale || 1) - 1) > 0.01;
+        b.hidden = !(zoomed || Math.abs(studioPanX) > 1 || Math.abs(studioPanY) > 1 || (rot > 0.5 && rot < 359.5) || studioFlipX);
+    });
+    safe(() => {
+        const tmBtn = $("tm-reset-view");
+        if (tmBtn) tmBtn.remove();
+        const lock = layersLocked();
+        document.querySelectorAll('[onclick*="addDrawLayer"]').forEach(b => {
+            b.disabled = lock;
+            b.classList.toggle("is-locked", lock);
+            b.title = lock ? "New layers are disabled in a shared room" : "";
+        });
+    });
+    safe(() => {
+        if (compPhase === "running" && compEndAt - Date.now() <= 0) compFinish();
+        hudPaint();
+        if (compPhase !== "idle" && !collabChannel) compEnd();
+    });
+    safe(() => {
+        const s = [!!collabChannel, !!collabIsHost, compPhase, compPreCat, compCat, compZone, roomCount() >= 2].join("|");
+        if (s !== compSig) { compSig = s; renderComp(); paintZones(); }
+    });
+}
+
+/* ======================================================================
+   BOOT
+====================================================================== */
+safe(injectCss);
+safe(hookChannel);
+safe(buildPostArea);
+safe(buildViewReset);
+safe(buildZones);
+safe(buildCompUI);
+safe(buildCompTab);
+safe(renderComp);
+safe(bindStrokesJsonPaste);
+safe(bindTabletLaptopScroll);
+safe(buildDidYouKnowCard);
+safe(initNativeApkFeatures);
+setInterval(tick, 300);
+})();
+/* ARTCHER_PATCH_V5_END */
+
+(function () {
+"use strict";
+if (window.__artDeepLinkV1) return;
+window.__artDeepLinkV1 = true;
+
+const TABS = ["style", "ref", "text", "layers", "shapes", "post", "team", "compete"];
+const VIEWS = { home: "home", draw: "draw", studio: "draw", wall: "wall", leaderboard: "leaderboard", lb: "leaderboard", more: "more", settings: "more" };
+const KNOWN = ["quickdraw", "wall", "leaderboard", "more", "view", "screen", "tab", "pane", "room", "collab", "event", "tutorial"];
+
+let lastRaw = "", lastAt = 0, tries = 0;
+
+function toast(m) { try { showToast(m); } catch (e) {} }
+
+function parse(raw) {
+    const out = new URLSearchParams();
+    let s = String(raw || "").trim();
+    if (!s) return out;
+    let query = "", hash = "";
+    const h = s.indexOf("#");
+    if (h >= 0) { hash = s.slice(h + 1); s = s.slice(0, h); }
+    const q = s.indexOf("?");
+    if (q >= 0) query = s.slice(q + 1);
+    else if (s.indexOf("=") >= 0 && s.indexOf("://") < 0) query = s;      // bare "tab=team"
+    [query, hash].forEach(part => {
+        if (!part) return;
+        try { new URLSearchParams(part).forEach((v, k) => { if (!out.has(k)) out.set(k, v); }); } catch (e) {}
+    });
+    return out;
+}
+
+function ready() {
+    return typeof switchView === "function" && typeof setDrawTab === "function" && !!document.getElementById("view-draw");
+}
+
+function go(view, tab) {
+    if (view) switchView(view);
+    if (view === "draw" && tab) setDrawTab(tab);
+}
+
+async function run(p, opts) {
+    let view = null, tab = null, quick = false;
+
+    if (p.get("quickdraw") === "1") { view = "draw"; tab = "style"; quick = true; }
+    if (p.get("wall") === "1") view = "wall";
+    if (p.get("leaderboard") === "1") view = "leaderboard";
+    if (p.get("more") === "1") view = "more";
+
+    const v = String(p.get("view") || p.get("screen") || "").toLowerCase();
+    if (VIEWS[v]) view = VIEWS[v];
+
+    const t = String(p.get("tab") || p.get("pane") || "").toLowerCase();
+    if (TABS.indexOf(t) !== -1) { tab = t; if (!view || view !== "draw") view = "draw"; }
+
+    const room = String(p.get("room") || p.get("collab") || "").toLowerCase();
+    const code = String(p.get("event") || "");
+
+    // events and rooms are handled once by the page itself on a normal page load
+    if (!opts.boot && code) {
+        focusLinkRequested = p.get("focus") === "1";
+        const ok = await joinEventByCode(code);
+        if (ok && !view && !room) view = "wall";
+    }
+
+    if (!opts.boot && room) {
+        if (/^[a-f0-9]{32}$/.test(room)) {
+            try { setCollabRoomInUrl(room); initializeCollaborationFromInvite(); } catch (e) { console.error(e); }
+            return;                                  // the invite flow opens Draw > Team itself
+        }
+        toast("This collaboration invite link is invalid");
+    }
+
+    go(view, tab);
+    if (quick) { try { setTool("brush"); } catch (e) {} }
+    if (p.get("tutorial") === "1" && typeof startTutorial === "function") startTutorial();
+}
+
+function handle(raw, opts) {
+    opts = opts || {};
+    raw = String(raw || "").trim();
+    if (!raw) return false;
+
+    const now = Date.now();
+    if (raw === lastRaw && now - lastAt < 1500) return true;     // Android may send the same link twice
+    lastRaw = raw; lastAt = now;
+
+    if (!ready()) {                                              // cold start: wait for the app to boot
+        if (tries++ < 40) setTimeout(() => { lastRaw = ""; handle(raw, opts); }, 250);
+        return false;
+    }
+    tries = 0;
+
+    const p = parse(raw);
+    run(p, opts).catch(e => console.error("Deep link failed.", e));
+    return true;
+}
+
+window.__handleArtcherDeepLink = raw => handle(raw);
+window.handleArtcherDeepLink = window.__handleArtcherDeepLink;
+
+/* build links for sharing / widgets / QR codes: artcherLink({tab:"team"}, true) */
+window.artcherLink = function (params, nativeScheme) {
+    const q = new URLSearchParams(params || {}).toString();
+    return nativeScheme ? "artcher://open?" + q : location.origin + location.pathname + (q ? "?" + q : "");
+};
+
+function consumeNative() {
+    try {
+        if (window.Android && typeof window.Android.consumePendingDeepLink === "function") {
+            const link = window.Android.consumePendingDeepLink();
+            if (link) handle(link);
+        }
+    } catch (e) { console.error("consumePendingDeepLink failed.", e); }
+}
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden) consumeNative(); });
+
+/* startup: pending link from the Android widget first, then the page URL */
+consumeNative();
+const here = parse(location.href);
+if (KNOWN.some(k => here.has(k))) handle(location.href, { boot: true });
+})();

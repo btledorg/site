@@ -1,189 +1,194 @@
 #!/usr/bin/env python3
 """
-update_walljs_v3.py - run AFTER update_walljs.py (V1) and update_walljs_v2.py (V2).
+ARTcher deep-link patch  ->  python update_deeplinks_v1.py freedomwall.html
 
-Usage:  python3 update_walljs_v3.py freedom.js
+Targeted patch:
+  * removes the old one-shot deep-link call from the v5 patch (it ran with the
+    old, limited handler and could double-join events)
+  * adds a new deep-link router that is called by the Android app
+    (window.__handleArtcherDeepLink) and by the page itself on startup
+    (Android.consumePendingDeepLink + the page URL)
 
-Changes:
-  * Guests see a note in the Post tab explaining why posting is disabled.
-  * When the room is full (2 people) the invite link, copy, share and QR are
-    hidden for the host too. They return if someone leaves.
-  * QR card redesigned: header, QR, "Scan to join". No code pill, no footer note.
-  * Team tab buttons sit in one row and share the width equally
-    (Start room | Scan invite, and Leave | Team chat).
+Supported link parameters (artcher://open?... or https://.../freedomwall.html?...)
+  quickdraw=1                  open the studio, Style tab, brush selected
+  wall=1                       open the Wall
+  leaderboard=1 | more=1       open Leaderboard / More
+  view=home|draw|wall|leaderboard|more
+  tab=style|ref|text|layers|shapes|post|team|compete   (opens Draw + that tab)
+  room=<32 hex>  (or #collab=<32 hex>)                 join a Team room
+  event=CODE [&focus=1]        join an event (opens the Wall unless view/tab given)
+  tutorial=1                   start the guided tour
+
+Examples
+  artcher://open?tab=compete
+  artcher://open?view=wall&event=AB12CD
+  https://btledorg.github.io/site/events/freedomwall.html?tab=team
+
+Safe to run more than once. A .bak backup is written the first time.
 """
 import re
 import shutil
 import sys
-import os
+from pathlib import Path
 
-V2 = "__ARTCHER_TEAM_UPDATE_V2__"
-MARKER = "__ARTCHER_TEAM_UPDATE_V3__"
-ANCHOR = 'const APK_DOWNLOAD_URL = "download/ARTcher-v1.11.apk";'
+START = "<!-- ARTCHER_DEEPLINK_V1_START -->"
+END = "<!-- ARTCHER_DEEPLINK_V1_END -->"
 
-BLOCK = r"""
-/* __ARTCHER_TEAM_UPDATE_V3__ =================================================
-   Post-disabled note, hide sharing when full, simple QR, equal-width buttons.
-=========================================================================== */
+JS = r'''
 (function () {
-    const s = document.createElement("style");
-    s.textContent =
-        ".tm-wrap .tm-actions{flex-wrap:nowrap}" +
-        ".tm-wrap .tm-actions>.tm-btn{flex:1 1 0;min-width:0;white-space:nowrap}" +
-        ".tm-wrap .tm-actions>.tm-btn span{overflow:hidden;text-overflow:ellipsis}" +
-        "#collab-post-note{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;margin:6px 0;border-radius:14px;" +
-        "background:var(--accent-soft,#eff6ff);border:1px solid #e2e8f0;font-size:12.5px;line-height:1.4;font-weight:600}" +
-        "#collab-post-note strong{display:block;font-size:13px;margin-bottom:2px}" +
-        "#collab-post-note small{display:block;font-weight:500;color:var(--muted,#64748b);font-size:11.5px}";
-    document.head.appendChild(s);
-})();
+"use strict";
+if (window.__artDeepLinkV1) return;
+window.__artDeepLinkV1 = true;
 
-/* ---------- room full? ---------- */
-function collabRoomFull() {
-    if (!collabChannel) return false;
-    try { return Object.keys(collabChannel.presenceState() || {}).length >= 2; }
-    catch (e) { return false; }
+const TABS = ["style", "ref", "text", "layers", "shapes", "post", "team", "compete"];
+const VIEWS = { home: "home", draw: "draw", studio: "draw", wall: "wall", leaderboard: "leaderboard", lb: "leaderboard", more: "more", settings: "more" };
+const KNOWN = ["quickdraw", "wall", "leaderboard", "more", "view", "screen", "tab", "pane", "room", "collab", "event", "tutorial"];
+
+let lastRaw = "", lastAt = 0, tries = 0;
+
+function toast(m) { try { showToast(m); } catch (e) {} }
+
+function parse(raw) {
+    const out = new URLSearchParams();
+    let s = String(raw || "").trim();
+    if (!s) return out;
+    let query = "", hash = "";
+    const h = s.indexOf("#");
+    if (h >= 0) { hash = s.slice(h + 1); s = s.slice(0, h); }
+    const q = s.indexOf("?");
+    if (q >= 0) query = s.slice(q + 1);
+    else if (s.indexOf("=") >= 0 && s.indexOf("://") < 0) query = s;      // bare "tab=team"
+    [query, hash].forEach(part => {
+        if (!part) return;
+        try { new URLSearchParams(part).forEach((v, k) => { if (!out.has(k)) out.set(k, v); }); } catch (e) {}
+    });
+    return out;
 }
 
-/* ---------- guest / room UI (replaces the V2 version) ---------- */
-collabApplyGuestUI = function () {
-    const inRoom = !!collabChannel, guest = collabIsGuest();
-    const hideIf = (id, cond) => {
-        const el = tmEl(id);
-        if (el) el.toggleAttribute("data-collab-hide", !!cond);
-    };
+function ready() {
+    return typeof switchView === "function" && typeof setDrawTab === "function" && !!document.getElementById("view-draw");
+}
 
-    /* Team tab: one row for the buttons */
-    const row = document.querySelector("#pane-team .collab-actions");
-    const chat = tmEl("collab-chat-pane-btn");
-    if (row && chat && chat.parentElement !== row) row.appendChild(chat);
-    hideIf("collab-chat-pane-btn", !inRoom);
-    hideIf("collab-start-btn", inRoom);
-    hideIf("tm-join-btn", inRoom);
-    hideIf("collab-invite", guest || collabRoomFull());   // link + copy + share + QR
+function go(view, tab) {
+    if (view) switchView(view);
+    if (view === "draw" && tab) setDrawTab(tab);
+}
 
-    /* Post tab */
-    document.querySelectorAll("[data-collab-post-hid]").forEach(el => {
-        el.removeAttribute("data-collab-hide");
-        el.removeAttribute("data-collab-post-hid");
-    });
-    const oldNote = tmEl("collab-post-note");
-    if (!guest) { if (oldNote) oldNote.remove(); return; }
+async function run(p, opts) {
+    let view = null, tab = null, quick = false;
 
-    const hide = el => { el.setAttribute("data-collab-hide", ""); el.setAttribute("data-collab-post-hid", ""); };
-    const btn = tmEl("submit-btn");
-    const quick = tmEl("focus-quick-post-btn");
-    if (quick) hide(quick);
-    if (!btn) return;
-    hide(btn);
+    if (p.get("quickdraw") === "1") { view = "draw"; tab = "style"; quick = true; }
+    if (p.get("wall") === "1") view = "wall";
+    if (p.get("leaderboard") === "1") view = "leaderboard";
+    if (p.get("more") === "1") view = "more";
 
-    const pane = btn.closest('[id^="pane-"],.tab-pane,.draw-pane,.pane');
-    if (pane && pane.querySelector(COLLAB_POST_KEEP)) {
-        const holdsKeep = el => el.id === "collab-post-note" || el.matches(COLLAB_POST_KEEP) || !!el.querySelector(COLLAB_POST_KEEP);
-        let node = btn;
-        while (node && node !== pane && node.parentElement) {
-            Array.from(node.parentElement.children).forEach(sib => {
-                if (sib !== node && !holdsKeep(sib)) hide(sib);
-            });
-            node = node.parentElement;
+    const v = String(p.get("view") || p.get("screen") || "").toLowerCase();
+    if (VIEWS[v]) view = VIEWS[v];
+
+    const t = String(p.get("tab") || p.get("pane") || "").toLowerCase();
+    if (TABS.indexOf(t) !== -1) { tab = t; if (!view || view !== "draw") view = "draw"; }
+
+    const room = String(p.get("room") || p.get("collab") || "").toLowerCase();
+    const code = String(p.get("event") || "");
+
+    // events and rooms are handled once by the page itself on a normal page load
+    if (!opts.boot && code) {
+        focusLinkRequested = p.get("focus") === "1";
+        const ok = await joinEventByCode(code);
+        if (ok && !view && !room) view = "wall";
+    }
+
+    if (!opts.boot && room) {
+        if (/^[a-f0-9]{32}$/.test(room)) {
+            try { setCollabRoomInUrl(room); initializeCollaborationFromInvite(); } catch (e) { console.error(e); }
+            return;                                  // the invite flow opens Draw > Team itself
         }
+        toast("This collaboration invite link is invalid");
     }
 
-    /* explain why posting is off */
-    let note = oldNote;
-    if (!note) {
-        note = document.createElement("div");
-        note.id = "collab-post-note";
-        note.setAttribute("role", "note");
-        note.innerHTML = '<span>🔒</span><div><strong>Posting is disabled</strong>' +
-            'Only the host can post a shared drawing.' +
-            '<small>Your own design comes back when you leave the room.</small></div>';
+    go(view, tab);
+    if (quick) { try { setTool("brush"); } catch (e) {} }
+    if (p.get("tutorial") === "1" && typeof startTutorial === "function") startTutorial();
+}
+
+function handle(raw, opts) {
+    opts = opts || {};
+    raw = String(raw || "").trim();
+    if (!raw) return false;
+
+    const now = Date.now();
+    if (raw === lastRaw && now - lastAt < 1500) return true;     // Android may send the same link twice
+    lastRaw = raw; lastAt = now;
+
+    if (!ready()) {                                              // cold start: wait for the app to boot
+        if (tries++ < 40) setTimeout(() => { lastRaw = ""; handle(raw, opts); }, 250);
+        return false;
     }
-    if (note.parentElement !== btn.parentElement || note.nextSibling !== btn) btn.parentElement.insertBefore(note, btn);
+    tries = 0;
+
+    const p = parse(raw);
+    run(p, opts).catch(e => console.error("Deep link failed.", e));
+    return true;
+}
+
+window.__handleArtcherDeepLink = raw => handle(raw);
+window.handleArtcherDeepLink = window.__handleArtcherDeepLink;
+
+/* build links for sharing / widgets / QR codes: artcherLink({tab:"team"}, true) */
+window.artcherLink = function (params, nativeScheme) {
+    const q = new URLSearchParams(params || {}).toString();
+    return nativeScheme ? "artcher://open?" + q : location.origin + location.pathname + (q ? "?" + q : "");
 };
 
-const _updateCollabPresenceUIV3 = updateCollabPresenceUI;
-updateCollabPresenceUI = function () {
-    const r = _updateCollabPresenceUIV3.apply(this, arguments);
-    try { collabApplyGuestUI(); } catch (e) {}
-    return r;
-};
+function consumeNative() {
+    try {
+        if (window.Android && typeof window.Android.consumePendingDeepLink === "function") {
+            const link = window.Android.consumePendingDeepLink();
+            if (link) handle(link);
+        }
+    } catch (e) { console.error("consumePendingDeepLink failed.", e); }
+}
 
-/* ---------- simple QR card ---------- */
-collabComposeQrCard = function (qrImg) {
-    const W = 520, H = 660;
-    const c = document.createElement("canvas");
-    c.width = W; c.height = H;
-    const x = c.getContext("2d");
-    const accent = (getComputedStyle(document.documentElement).getPropertyValue("--accent") || "#1d4ed8").trim();
+document.addEventListener("visibilitychange", () => { if (!document.hidden) consumeNative(); });
 
-    x.fillStyle = "#eef2f7"; x.fillRect(0, 0, W, H);
-    x.save();
-    x.shadowColor = "rgba(15,23,42,.18)"; x.shadowBlur = 28; x.shadowOffsetY = 8;
-    x.fillStyle = "#fff"; x.beginPath(); x.roundRect(30, 30, W - 60, H - 60, 32); x.fill();
-    x.restore();
-
-    x.save();
-    x.beginPath(); x.roundRect(30, 30, W - 60, 120, [32, 32, 0, 0]); x.clip();
-    const g = x.createLinearGradient(30, 30, W - 30, 150);
-    g.addColorStop(0, accent); g.addColorStop(1, "#7c3aed");
-    x.fillStyle = g; x.fillRect(30, 30, W - 60, 120);
-    x.restore();
-    x.textAlign = "center"; x.fillStyle = "#fff";
-    x.font = "800 38px Inter, sans-serif"; x.fillText("Draw together", W / 2, 106);
-
-    const qs = 320, qx = (W - qs) / 2, qy = 186;
-    x.imageSmoothingEnabled = false;
-    x.drawImage(qrImg, qx, qy, qs, qs);
-    x.imageSmoothingEnabled = true;
-
-    x.fillStyle = "#0f172a"; x.font = "800 32px Inter, sans-serif";
-    x.fillText("Scan to join", W / 2, qy + qs + 70);
-    return c.toDataURL("image/png");
-};
-
-/* ---------- init ---------- */
-(function () {
-    const w = tmEl("collab-qr-card");
-    if (w) w.dataset.inviteUrl = "";            // force the QR to redraw with the new design
-    try { renderCollabInviteQR(); } catch (e) {}
-    try { collabApplyGuestUI(); } catch (e) {}
+/* startup: pending link from the Android widget first, then the page URL */
+consumeNative();
+const here = parse(location.href);
+if (KNOWN.some(k => here.has(k))) handle(location.href, { boot: true });
 })();
-"""
+'''
 
+HTML_BLOCK = "\n" + START + "\n<script id=\"artcher-deeplink-v1\">" + JS + "</script>\n" + END + "\n"
 
-def anchor_regex(text):
-    return re.compile(r"\s+".join(re.escape(t) for t in text.split()))
+OLD_CALL = re.compile(
+    r"if\s*\(\s*window\.location\.search\s*\)\s*\{\s*window\.__handleArtcherDeepLink\(\s*window\.location\.href\s*\)\s*;\s*\}"
+)
 
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python3 update_walljs_v3.py freedom.js")
+        print("usage: python update_deeplinks_v1.py freedomwall.html")
         sys.exit(1)
-    path = sys.argv[1]
-    if not os.path.isfile(path):
-        print("File not found: " + path)
-        sys.exit(1)
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        src = f.read()
-    if MARKER in src:
-        print("V3 already applied.")
-        return
-    if V2 not in src:
-        print("Run update_walljs.py (V1) and update_walljs_v2.py (V2) first.")
-        sys.exit(2)
-    matches = list(anchor_regex(ANCHOR).finditer(src))
-    if len(matches) != 1:
-        print("[FAIL] APK anchor -> %d matches (expected 1)" % len(matches))
-        sys.exit(2)
-    m = matches[0]
-    out = src[:m.start()] + BLOCK + "\n" + m.group(0) + src[m.end():]
-    bak = path + ".v3.bak"
-    if not os.path.exists(bak):
-        shutil.copyfile(path, bak)
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(out)
-    print("Done. V3 applied to " + path)
+    path = Path(sys.argv[1])
+    html = path.read_text(encoding="utf-8")
+
+    backup = path.with_suffix(path.suffix + ".bak")
+    if not backup.exists():
+        shutil.copyfile(path, backup)
+
+    html = re.sub(re.escape(START) + r".*?" + re.escape(END) + r"\n?", "", html, flags=re.S)
+
+    html, n = OLD_CALL.subn("/* deep link boot call moved to ARTCHER_DEEPLINK_V1 */", html)
+    print("Old startup deep-link call removed:" , "yes" if n else "not found (already removed)")
+
+    idx = html.lower().rfind("</body>")
+    if idx == -1:
+        html += HTML_BLOCK
+    else:
+        html = html[:idx] + HTML_BLOCK.lstrip("\n") + html[idx:]
+
+    path.write_text(html, encoding="utf-8")
+    print("Patched", path, "(backup:", backup.name + ")")
 
 
 if __name__ == "__main__":

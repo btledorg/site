@@ -1,8 +1,8 @@
 {
-    "versionCode": 22,
-    "versionName": "1.22",
-    "apkUrl": "https://btledorg.github.io/site/events/download/ARTcher-v1.22.apk",
+    "versionCode": 24,
+    "versionName": "1.24",
+    "apkUrl": "https://btledorg.github.io/site/events/download/ARTcher-v1.24.apk",
     "changeLog": "Added new features and bug fixes!",
-    "appVersion": "1.0.43",
-    "siteChangeLog": "- Revamped Radio Mode (stability fixes still ongoing)\n- Revamped weather system and seasonal effects\n- Optimized drawing canvas and brush performance\n- General app performance optimizations\n- New Team room: cleaner layout, simple QR invite, host/guest roles, auto-hidden invites when the room is full\n- Synced radio: listen along with the host\n- Host-only posting in shared rooms, with a clear message for guests\n- Your own design is now safe while in a room and returns when you leave\n- Host can resume a room after a refresh\n- Terms & Conditions shown before posting\n- Wall tiles can now only be claimed next to existing art"
+    "appVersion": "1.0.44",
+    "siteChangeLog": "- Revamped Post tab with grouped Destination wall, Artist signature, and combined size/stroke meter cards\n- Added destination wall dropdown selector that dynamically updates posting context\n- Added floating Reset view button on the canvas to restore 100% zoom, pan, rotation, and flip\n- Locked adding new drawing layers during shared rooms and Duel competitions\n- Added live Team room tracing image sync (image, position, rotation, and scale)\n- Added Compete tab with 10-minute split-canvas Duel mode, random topics, 5-second countdown, and automatic wall posting\n- Added multi-layer StrokesJSON copy and paste support (via paste event, 5-tap gestures, and helpers)\n- Added trackpad/wheel scrolling, Ctrl/Cmd wheel zoom, and Spacebar or middle-click drag panning\n- Added rotating Did you know? tips card below the studio sheet with tap-to-cycle and dismiss controls\n- Added native Android APK bridges for keep-screen-on while drawing, stylus palm rejection and pressure, volume-button undo/redo, direct share sheet, local draft backup/restore, and deep links"
 }
