@@ -13573,6 +13573,9 @@ function compCancelClick() {
 }
 function compAcceptInvite() {
     if (compPhase !== "invited" || !compId || !collabChannel) return;
+    // The invite has been accepted; it must no longer expire while the host
+    // processes the acceptance and sends the duel-start message.
+    clearTimeout(compInviteTimer);
     showInviteModal(false);
     collabSend("comp-accept", { peerId: collabSelfKey, id: compId });
     showToast("Accepted! Waiting for host to start\u2026");
@@ -13628,7 +13631,9 @@ function compRecvAccept(p) {
     compBeginLocal("L");
 }
 function compRecvGo(p) {
-    if (!collabChannel || !collabIsHost || !p || p.id !== compId || p.peerId === collabSelfKey) return;
+    // comp-go is sent by the host and must be handled by the guest.
+    // The previous collabIsHost check made the guest ignore the start signal.
+    if (!collabChannel || collabIsHost || !p || p.id !== compId || p.peerId === collabSelfKey) return;
     if (compPhase !== "invited" && compPhase !== "idle") return;
     clearTimeout(compInviteTimer);
     showInviteModal(false);
