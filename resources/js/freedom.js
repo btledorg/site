@@ -13935,7 +13935,7 @@ window.compCancelClick = compCancelClick;
 window.compFinishEarlyClick = compFinishEarlyClick;
 
 /* ======================================================================
-6. HIDDEN FEATURE: MULTI-LAYER COPY & PASTE StrokesJSON (Ctrl+V + 5-Tap)
+6. HIDDEN FEATURE: MULTI-LAYER EXPORT & IMPORT StrokesJSON (.json FILE + Ctrl+V + 5-Tap)
 ====================================================================== */
 function sanitizeStrokeList(rawList) {
     if (!Array.isArray(rawList)) return [];
@@ -14018,48 +14018,60 @@ function getSerializedStrokesJson() {
     return "[]";
 }
 
-async function copyStrokesToClipboard() {
+function buildStrokesFilename() {
+    const rawAuthor = $("author-input") && typeof $("author-input").value === "string" ? $("author-input").value.trim() : "";
+    const slug = rawAuthor
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 24) || "archerstudio";
+    const stamp = new Date().toISOString().slice(0, 10);
+    return `${slug}-strokes-${stamp}.json`;
+}
+
+async function exportStrokesJsonFile() {
     const json = getSerializedStrokesJson();
     if (!json || json === "[]") {
-        showToast("No strokes on canvas to copy");
+        showToast("No strokes on canvas to export");
         return false;
     }
-    let copied = false;
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        try {
-            await navigator.clipboard.writeText(json);
-            copied = true;
-        } catch (e) {}
-    }
-    if (!copied) {
-        try {
-            const ta = document.createElement("textarea");
-            ta.value = json;
-            ta.setAttribute("readonly", "");
-            ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
-            document.body.appendChild(ta);
-            ta.select();
-            ta.setSelectionRange(0, json.length);
-            copied = document.execCommand("copy");
-            ta.remove();
-        } catch (e) {}
-    }
-    if (copied) {
-        const parsed = JSON.parse(json);
-        const isMulti = parsed && !Array.isArray(parsed) && Array.isArray(parsed.layers);
-        const count = isMulti
-            ? parsed.layers.reduce((n, l) => n + (l.strokes ? l.strokes.length : 0), 0)
-            : parsed.length;
+
+    const parsed = JSON.parse(json);
+    const isMulti = parsed && !Array.isArray(parsed) && Array.isArray(parsed.layers);
+    const count = isMulti
+        ? parsed.layers.reduce((n, l) => n + (l.strokes ? l.strokes.length : 0), 0)
+        : parsed.length;
+    const filename = buildStrokesFilename();
+
+    try {
+        const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
         haptic(14);
         showToast(
             isMulti
-                ? ("Copied " + count + " strokes across " + parsed.layers.length + " layers")
-                : ("Copied " + count + " strokes as StrokesJSON")
+                ? (`Exported ${filename} (${count} strokes, ${parsed.layers.length} layers)`)
+                : (`Exported ${filename} (${count} strokes)`)
         );
-    } else {
-        showToast("Couldn't copy StrokesJSON to clipboard");
+        return true;
+    } catch (e) {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            try {
+                await navigator.clipboard.writeText(json);
+                showToast("File download unavailable here · copied StrokesJSON instead");
+                return true;
+            } catch (_) {}
+        }
+        showToast("Couldn't export StrokesJSON file");
+        return false;
     }
-    return copied;
 }
 
 function applyImportedStrokes(payload) {
@@ -14159,7 +14171,7 @@ function applyImportedStrokes(payload) {
             payload.multiLayer
                 ? ("Load " + payload.layers.length + " layers (" + payload.totalStrokes + " strokes)?")
                 : ("Load " + payload.totalStrokes + " strokes from JSON?"),
-            "Replace your current drawing on the canvas so you can edit the pasted StrokesJSON.",
+            "Replace your current drawing on the canvas so you can edit the imported StrokesJSON.",
             () => loadNow(true),
             { okLabel: "Replace canvas" }
         );
@@ -14168,27 +14180,50 @@ function applyImportedStrokes(payload) {
     }
 }
 
-async function importStrokesFromClipboard() {
-    if (!navigator.clipboard || typeof navigator.clipboard.readText !== "function") {
-        showToast("Clipboard access unavailable here");
+function getStrokesJsonFileInput() {
+    let input = document.getElementById("art-strokes-json-file");
+    if (!input) {
+        input = document.createElement("input");
+        input.type = "file";
+        input.id = "art-strokes-json-file";
+        input.accept = ".json,application/json,text/plain";
+        input.style.display = "none";
+        input.addEventListener("change", () => {
+            const file = input.files && input.files[0];
+            input.value = "";
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                const text = typeof reader.result === "string" ? reader.result : "";
+                const payload = parseStrokesJsonPayload(text);
+                if (!payload) {
+                    showToast("Selected file is not valid StrokesJSON");
+                    return;
+                }
+                applyImportedStrokes(payload);
+            };
+            reader.onerror = () => showToast("Couldn't read selected JSON file");
+            reader.readAsText(file);
+        });
+        document.body.appendChild(input);
+    }
+    return input;
+}
+
+function importStrokesFromFile() {
+    if (layersLocked()) {
+        showToast("Cannot import StrokesJSON during a shared room or duel");
         return;
     }
-    try {
-        const text = await navigator.clipboard.readText();
-        const payload = parseStrokesJsonPayload(text);
-        if (!payload) {
-            showToast("Clipboard does not contain valid StrokesJSON");
-            return;
-        }
-        applyImportedStrokes(payload);
-    } catch (err) {
-        showToast("Allow clipboard permission to paste StrokesJSON");
-    }
+    const input = getStrokesJsonFileInput();
+    input.value = "";
+    input.click();
 }
 
 function bindStrokesJsonPaste() {
     if (window.__artStrokesPasteBound) return;
     window.__artStrokesPasteBound = true;
+    getStrokesJsonFileInput();
 
     document.addEventListener("paste", e => {
         const ae = document.activeElement;
@@ -14200,37 +14235,39 @@ function bindStrokesJsonPaste() {
         safe(() => applyImportedStrokes(payload));
     });
 
-    let pasteTaps = 0, pasteTimer = 0;
-    let copyTaps = 0, copyTimer = 0;
+    let importTaps = 0, importTimer = 0;
+    let exportTaps = 0, exportTimer = 0;
 
     document.addEventListener("click", e => {
         const pill = e.target && e.target.closest("#ps-stats-pill, #studio-stats");
         if (pill) {
-            pasteTaps++;
-            clearTimeout(pasteTimer);
-            pasteTimer = setTimeout(() => { pasteTaps = 0; }, 1800);
-            if (pasteTaps >= 5) {
-                pasteTaps = 0;
-                clearTimeout(pasteTimer);
-                importStrokesFromClipboard();
+            importTaps++;
+            clearTimeout(importTimer);
+            importTimer = setTimeout(() => { importTaps = 0; }, 1800);
+            if (importTaps >= 5) {
+                importTaps = 0;
+                clearTimeout(importTimer);
+                importStrokesFromFile();
             }
             return;
         }
 
         const destHead = e.target && e.target.closest("#ps-dest-card .ps-card-head");
         if (destHead) {
-            copyTaps++;
-            clearTimeout(copyTimer);
-            copyTimer = setTimeout(() => { copyTaps = 0; }, 1800);
-            if (copyTaps >= 5) {
-                copyTaps = 0;
-                clearTimeout(copyTimer);
-                copyStrokesToClipboard();
+            exportTaps++;
+            clearTimeout(exportTimer);
+            exportTimer = setTimeout(() => { exportTaps = 0; }, 1800);
+            if (exportTaps >= 5) {
+                exportTaps = 0;
+                clearTimeout(exportTimer);
+                exportStrokesJsonFile();
             }
         }
     });
 }
-window.copyStrokesJson = copyStrokesToClipboard;
+window.exportStrokesJson = exportStrokesJsonFile;
+window.copyStrokesJson = exportStrokesJsonFile;
+window.importStrokesJsonFile = importStrokesFromFile;
 window.loadStrokesJson = raw => {
     const payload = typeof raw === "string" ? parseStrokesJsonPayload(raw) : parseStrokesJsonPayload(JSON.stringify(raw));
     if (payload) applyImportedStrokes(payload);
@@ -14707,15 +14744,38 @@ function tick() {
         if (s !== compSig) { compSig = s; renderComp(); paintZones(); }
     });
     safe(() => {
-    const ready = canCompete();
-    const s = [!!collabChannel, !!collabIsHost, compPhase, compPreCat, compCat, compZone, ready].join("|");
-    if (s !== compSig) {
-        compSig = s;
-        compApply();
-        renderComp();
-        paintZones();
-    }
-});
+        const ready = canCompete();
+        const s = [!!collabChannel, !!collabIsHost, compPhase, compPreCat, compCat, compZone, ready].join("|");
+        if (s !== compSig) {
+            compSig = s;
+            compApply();
+            renderComp();
+            paintZones();
+        }
+    });
+    safe(() => {
+        if (compPhase === "running" && compEndAt - Date.now() <= 0) compFinish();
+        hudPaint();
+        if (compPhase !== "idle" && !collabChannel) {
+            compEnd();
+            return;
+        }
+        if (compPhase !== "idle" && collabChannel && roomCount() < 2) {
+            if (compPhase === "invited" || compPhase === "countdown") {
+                compEnd("Duel cancelled: your teammate left the room");
+                return;
+            }
+            if (!__duelPeerLeftNotified) {
+                __duelPeerLeftNotified = true;
+                showToast("Your teammate left the room. You can finish and post solo.");
+                if (compPhase === "ending") {
+                    __duelUpdateReviewUI();
+                    __duelCheckBothReadyToPost();
+                }
+                renderComp();
+            }
+        }
+    });
 }
 
 /* ======================================================================
@@ -15255,12 +15315,19 @@ function __duelCloseReviewOverlay() {
     document.getElementById("duel-review-overlay")?.remove();
 }
 
+var __duelPeerLeftNotified = false;
+
+function __duelIsSoloRemaining() {
+    return !collabChannel || roomCount() < 2;
+}
+
 function __duelUpdateReviewUI() {
     const overlay = document.getElementById("duel-review-overlay");
     if (!overlay) return;
     const role = collabIsHost ? "host" : "guest";
+    const solo = __duelIsSoloRemaining();
     const myReady = !!__duelReviewVotes[role];
-    const otherReady = !!__duelReviewVotes[collabIsHost ? "guest" : "host"];
+    const otherReady = solo ? true : !!__duelReviewVotes[collabIsHost ? "guest" : "host"];
 
     const statusEl = overlay.querySelector(".dr-status");
     const nextBtn = overlay.querySelector(".dr-next-btn");
@@ -15277,13 +15344,17 @@ function __duelUpdateReviewUI() {
             nextBtn.textContent = "Waiting for teammate…";
         } else {
             nextBtn.disabled = false;
-            nextBtn.textContent = "Continue & Post";
+            nextBtn.textContent = solo ? "Post Solo" : "Continue & Post";
         }
     }
 
     if (statusEl) {
         if (__duelReviewPosting || (myReady && otherReady)) {
-            statusEl.textContent = "Both artists ready! Posting artwork to the wall…";
+            statusEl.textContent = solo
+                ? "Posting your duel artwork to the wall…"
+                : "Both artists ready! Posting artwork to the wall…";
+        } else if (solo) {
+            statusEl.textContent = "Your teammate left the room. Replay your strokes or post solo whenever you're ready.";
         } else if (myReady) {
             statusEl.textContent = "You're ready. Waiting for your teammate to finish admiring…";
         } else if (otherReady) {
@@ -15373,18 +15444,72 @@ function __duelReceiveReviewReady(p) {
 }
 
 function __duelCheckBothReadyToPost() {
-    if (compPhase !== "ending" || !__duelReviewVotes.host || !__duelReviewVotes.guest) return;
-    if (__duelReviewPosting) return;
+    if (compPhase !== "ending") return;
+    const solo = __duelIsSoloRemaining();
+    const ready = solo
+        ? !!__duelReviewVotes[collabIsHost ? "host" : "guest"]
+        : (__duelReviewVotes.host && __duelReviewVotes.guest);
+
+    if (!ready || __duelReviewPosting) return;
     __duelReviewPosting = true;
     __duelUpdateReviewUI();
 
-    if (collabIsHost) {
-        setTimeout(() => { __duelExecuteHostPost(); }, 450);
+    if (collabIsHost || solo) {
+        setTimeout(() => { __duelExecutePost(solo); }, 450);
     } else {
         clearTimeout(compGuestTimer);
         compGuestTimer = setTimeout(() => {
-            if (compPhase === "ending") compEnd("The host didn't finish posting");
+            if (compPhase === "ending") {
+                if (__duelIsSoloRemaining()) __duelExecutePost(true);
+                else compEnd("The host didn't finish posting");
+            }
         }, 25000);
+    }
+}
+async function __duelExecutePost(soloFallback) {
+    if (compPhase !== "ending") return;
+    if (!collabIsHost && !soloFallback) return;
+
+    let guard = 0;
+    while (__duelReplayBusy && guard++ < 40) {
+        await new Promise(r => setTimeout(r, 100));
+    }
+    const input = document.getElementById("author-input");
+    const prev = input ? input.value : "";
+    const id = compId;
+    try {
+        const hasStrokes = typeof getAllFlattenedStrokes === "function" && getAllFlattenedStrokes(false).length > 0;
+        if (!hasStrokes) {
+            __duelPosted = false;
+            if (collabChannel) collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+            showToast("Nobody drew anything, so nothing was posted");
+            return;
+        }
+        const nm = compNames();
+        if (input) {
+            input.value = soloFallback
+                ? String(collabArtistName() || (collabIsHost ? nm.L : nm.R)).slice(0, 60)
+                : (nm.L + " × " + nm.R).slice(0, 60);
+        }
+        const anon = document.getElementById("post-anonymous");
+        if (anon) anon.checked = false;
+        compPosting = true;
+        await submitToWallCore();
+        __duelPosted = true;
+        if (collabChannel) collabSend("comp-posted", { peerId: collabSelfKey, id, ok: true });
+        if (!collabIsHost && soloFallback) {
+            switchView("wall");
+            showToast("Your duel artwork was posted to the wall!");
+        }
+    } catch (e) {
+        __duelPosted = false;
+        console.error("Competition post failed.", e);
+        if (collabChannel) collabSend("comp-posted", { peerId: collabSelfKey, id, ok: false });
+        showToast("Couldn't post the competition drawing");
+    } finally {
+        compPosting = false;
+        if (input) input.value = prev;
+        compEnd();
     }
 }
 
@@ -15429,6 +15554,7 @@ async function __duelExecuteHostPost() {
 function __duelEnterMomentReview() {
     __duelReviewVotes = { host: false, guest: false };
     __duelReviewPosting = false;
+    __duelPeerLeftNotified = false;
     clearTimeout(compGuestTimer);
     clearTimeout(compEarlyPostTimer);
     // Reset zoom/pan so the full split artwork is centered and unobstructed to admire
@@ -15448,10 +15574,16 @@ compFinish = function () {
 };
 
 compCheckEarlyFinish = function () {
-    if (compPhase !== "running" || !compEarlyVotes.host || !compEarlyVotes.guest) return;
+    if (compPhase !== "running") return;
+    const solo = __duelIsSoloRemaining();
+    const canEnd = solo
+        ? !!compEarlyVotes[collabIsHost ? "host" : "guest"]
+        : (compEarlyVotes.host && compEarlyVotes.guest);
+    if (!canEnd) return;
+
     clearTimeout(compEarlyPostTimer);
     setPhase("ending");
-    showToast("Both artists agreed! Take a moment to review your artwork.");
+    showToast(solo ? "Finishing solo duel…" : "Both artists agreed! Take a moment to review your artwork.");
     haptic(30);
     renderComp();
     __duelEnterMomentReview();
