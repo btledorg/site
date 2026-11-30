@@ -6678,6 +6678,122 @@ Object.assign(window, { startCollaboration, startCollabRoom, leaveCollaboration,
                                 showToast(sw.checked ? "Focus mode enabled for new invite links." : "Focus mode disabled for new invite links.");
                             }
                             window.onFocusModeSwitch = onFocusModeSwitch;
+
+/**
+ * Freedom Wall Native Intent & Share Bridge Helper (freedom.js)
+ */
+window.FreedomIntent = (function () {
+  function isAndroidNative() {
+    return typeof window.AndroidIntent !== "undefined" && window.AndroidIntent !== null;
+  }
+
+  return {
+    // Share text, room invite link (#collab=ROOM_ID), or event link (?event=CODE)
+    shareText: function (title, text, url) {
+      if (isAndroidNative() && window.AndroidIntent.shareText) {
+        window.AndroidIntent.shareText(title || "Freedom Wall", text || "", url || "");
+        return;
+      }
+      const fullShareText = [text, url].filter(Boolean).join("\n\n");
+      if (navigator.share) {
+        navigator.share({ title: title || "Freedom Wall", text: text, url: url }).catch(function () {});
+      } else if (navigator.clipboard) {
+        navigator.clipboard.writeText(fullShareText).then(function () {
+          if (typeof showToast === "function") showToast("Copied link to clipboard!");
+        });
+      }
+    },
+
+    // Share canvas artwork PNG base64 data URL
+    shareImageBase64: function (dataUrl, caption) {
+      if (isAndroidNative() && window.AndroidIntent.shareImageBase64) {
+        window.AndroidIntent.shareImageBase64(dataUrl, caption || "Check out my drawing on Freedom Wall!");
+        return;
+      }
+      if (navigator.share && window.dataURLtoFile) {
+        try {
+          const file = window.dataURLtoFile(dataUrl, "artwork.png");
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            navigator.share({ files: [file], title: "Freedom Wall Artwork", text: caption }).catch(function () {});
+            return;
+          }
+        } catch (e) {}
+      }
+      // Fallback: download PNG file
+      const a = document.createElement("a");
+      a.href = dataUrl;
+      a.download = "freedom_wall_drawing.png";
+      a.click();
+    },
+
+    // Open external link (mailto:, tel:, external websites)
+    openExternalUrl: function (url) {
+      if (isAndroidNative() && window.AndroidIntent.openExternalUrl) {
+        window.AndroidIntent.openExternalUrl(url);
+        return;
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+})();
+
+
+// === FREEDOM WALL INTENTS REGISTRY ===
+const FREEDOM_INTENTS = Object.freeze({
+  // Backend & Realtime
+  addFreedomWall: { category: "gas-post", action: "addFreedomWall" },
+  reactFreedomWall: { category: "gas-post", action: "reactFreedomWall" },
+  createFWEvent: { category: "gas-post", action: "createFWEvent" },
+  endFWEvent: { category: "gas-post", action: "endFWEvent" },
+  getFreedomWall: { category: "gas-get", module: "freedomwall" },
+  getFreedomWallReactions: { category: "gas-get", module: "freedomwallreactions" },
+  getFWEvent: { category: "gas-get", module: "fwevent" },
+
+  // Deep Links
+  focusMode: { category: "url", param: "focus", value: "1" },
+  eventInvite: { category: "url", param: "event" },
+  collabInvite: { category: "hash", key: "collab" },
+
+  // Studio & Collab Hooks
+  showInviteModal: { category: "window", fn: "showInviteModal" },
+  switchWipDraft: { category: "window", fn: "switchWipDraft" },
+  renameWipDraft: { category: "window", fn: "renameWipDraft" },
+  newWipDraft: { category: "window", fn: "newWipDraft" },
+  deleteWipDraft: { category: "window", fn: "deleteWipDraft" },
+  setBrushSize: { category: "window", fn: "setBrushSize" },
+  setBrushKind: { category: "window", fn: "setBrushKind" },
+  setBrushStabilizer: { category: "window", fn: "setBrushStabilizer" },
+  maybePromptTutorial: { category: "window", fn: "maybePromptTutorial" },
+  toggleStudioFlip: { category: "window", fn: "toggleStudioFlip" },
+  rotateStudioBy: { category: "window", fn: "rotateStudioBy" },
+  extractReferencePalette: { category: "window", fn: "extractReferencePalette" },
+  startCollaboration: { category: "window", fn: "startCollaboration" },
+  startCollabRoom: { category: "window", fn: "startCollabRoom" },
+  leaveCollaboration: { category: "window", fn: "leaveCollaboration" },
+  copyCollabInvite: { category: "window", fn: "copyCollabInvite" },
+  collabChatSend: { category: "window", fn: "collabChatSend" },
+  collabChatToggle: { category: "window", fn: "collabChatToggle" },
+  getCollabRoomCode: { category: "window", fn: "getCollabRoomCode" },
+  isCollabHost: { category: "window", fn: "isCollabHost" },
+  isCollabConnected: { category: "window", fn: "isCollabConnected" },
+  openQRScanner: { category: "window", fn: "openQRScanner" },
+  closeQRScanner: { category: "window", fn: "closeQRScanner" },
+  startQRScanner: { category: "window", fn: "startQRScanner" },
+  submitScannedQR: { category: "window", fn: "submitScannedQR" },
+  onFocusModeSwitch: { category: "window", fn: "onFocusModeSwitch" }
+});
+
+window.getFreedomIntents = () => FREEDOM_INTENTS;
+window.triggerFreedomIntent = (intentName, ...args) => {
+  const meta = FREEDOM_INTENTS[intentName];
+  if (!meta) return { ok: false, error: `Unknown intent: ${intentName}` };
+  if (meta.category === "window" && typeof window[meta.fn] === "function") {
+    return { ok: true, result: window[meta.fn](...args) };
+  }
+  return { ok: false, intent: intentName, meta };
+};
+// === END FREEDOM WALL INTENTS REGISTRY ===
+
                             function buildEventInviteUrl(code) {
                                 var url = new URL(location.pathname, location.origin);
                                 url.searchParams.set("event", code);
