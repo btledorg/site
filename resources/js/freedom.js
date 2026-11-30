@@ -16089,7 +16089,7 @@ function __v7Style() {
         "body.duel-review-mode #duel-reaction-tray{display:none!important}" +
         "body.duel-replaying #duel-review-overlay{display:none!important}" +
         "#duel-reaction-float{z-index:1400!important}" +
-        "#duel-review-overlay{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 12px + var(--dr-kb,0px));transform:translateX(-50%);z-index:499;width:min(420px,calc(100vw - 20px));display:flex;flex-direction:column;gap:8px;pointer-events:none}" +
+        "#duel-review-overlay{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 12px + var(--dr-kb,0px));transform:translateX(-50%);z-index:100;width:min(420px,calc(100vw - 20px));display:flex;flex-direction:column;gap:8px;pointer-events:none}" +
         "#duel-review-overlay>*{pointer-events:auto}" +
         "#duel-review-overlay #dr-chat-slot{display:flex;flex-direction:column}" +
         "#duel-review-overlay #collab-chat-overlay{position:static;right:auto;bottom:auto;width:auto;max-width:none;z-index:auto;animation:drUp .18s ease-out;box-shadow:0 12px 32px rgba(15,23,42,.22)}" +
@@ -17922,3 +17922,445 @@ if (KNOWN.some(k => here.has(k))) handle(location.href, { boot: true });
 })();
 /* __ARTCHER_TEAM_TOPIC_CANVAS_V1_END__ */
 
+
+/* __ARTCHER_RENDER_STYLE_V2__ ===============================================
+   Wall animation style + lag detector.
+   More > Performance > "Rendering style" (custom dropdown)
+     all  : animate every drawing at the same time (original behavior)
+     view : animate only the drawings that are on screen
+     one  : animate one drawing at a time; the next one starts when the
+            current one is almost done (~85%)
+     none : no animation, drawings appear instantly
+   More > Performance > "Animation speed": slider, 0.5x - 3x (applies to every style except none)
+   More > Performance > "Lag alerts": toast only, when the wall is almost lagging
+   Paste at the very END of the main script (after the last patch block).
+=========================================================================== */
+(function () {
+    "use strict";
+    if (window.__artRenderStyleV2) return;
+    window.__artRenderStyleV2 = true;
+
+    var $ = function (id) { return document.getElementById(id); };
+    var KEY_MODE = "fw_render_mode_v1";
+    var KEY_FPS = "fw_lag_alert_v1";
+    var NEXT_AT = 0.85;          // one-by-one: start the next drawing at 85% of the current one
+    var BASE_SPEED = 1.25;       // animateStrokes multiplier at 1.0x
+    var KEY_SPEED = "fw_anim_speed_v1";
+    var SPEED_MIN = 0.5, SPEED_MAX = 3, SPEED_STEP = 0.1;
+
+    var MODES = {
+        all:  { label: "Render all at once", desc: "Animates every drawing at the same time. Heaviest on slow devices." },
+        view: { label: "Render on view",     desc: "Animates only the drawings on screen. Recommended." },
+        one:  { label: "Render one by one",  desc: "Animates drawings one after another. The next starts when the current one is almost done." },
+        none: { label: "Don\u2019t render",  desc: "No animation. Drawings appear instantly." }
+    };
+    var ORDER = ["all", "view", "one", "none"];
+    var ICONS = {
+        all:  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>',
+        view: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+        one:  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2" opacity=".55"/><circle cx="19" cy="12" r="2" opacity=".25"/></svg>',
+        none: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>'
+    };
+    var CHEVRON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>';
+    var CHECK = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+
+    var mode = lsGet(KEY_MODE, "view");
+    if (!MODES[mode]) mode = "view";
+    var userSpeed = Number(lsGet(KEY_SPEED, 1));
+    if (!isFinite(userSpeed)) userSpeed = 1;
+    userSpeed = Math.max(SPEED_MIN, Math.min(SPEED_MAX, userSpeed));
+
+    /* ------------------------------------------------------------------
+       CSS
+    ------------------------------------------------------------------ */
+    (function injectCss() {
+        if ($("rs-style")) return;
+        var s = document.createElement("style");
+        s.id = "rs-style";
+        s.textContent =
+            ".rs-btn{display:inline-flex;align-items:center;gap:8px;max-width:168px;padding:8px 10px 8px 12px;border-radius:12px;border:1.5px solid #e2e8f0;background:var(--surface,#fff);color:var(--ink,#0f172a);font:700 12.5px/1.1 inherit;cursor:pointer;flex:none;transition:border-color .15s}" +
+            ".rs-btn:hover,.rs-btn[aria-expanded=true]{border-color:var(--accent,#1d4ed8)}" +
+            ".rs-btn:focus-visible{outline:3px solid color-mix(in srgb,var(--accent,#1d4ed8) 40%,transparent);outline-offset:2px}" +
+            ".rs-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+            ".rs-btn svg{flex:none;transition:transform .15s;color:var(--muted,#64748b)}" +
+            ".rs-btn[aria-expanded=true] svg{transform:rotate(180deg)}" +
+            ".rs-menu{position:fixed;z-index:2000;display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:14px;border:1px solid #e2e8f0;background:var(--surface,#fff);color:var(--ink,#0f172a);box-shadow:0 16px 40px rgba(15,23,42,.22);animation:rsIn .12s ease-out}" +
+            "@keyframes rsIn{from{opacity:0;transform:translateY(-4px) scale(.98)}to{opacity:1;transform:none}}" +
+            ".rs-opt{display:flex;align-items:flex-start;gap:10px;width:100%;padding:9px 10px;border:0;border-radius:10px;background:transparent;color:inherit;text-align:left;font:inherit;cursor:pointer}" +
+            ".rs-opt:hover,.rs-opt:focus-visible{background:var(--accent-soft,#eff6ff);outline:none}" +
+            ".rs-opt .rs-ico{flex:none;width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft,#eff6ff);color:var(--accent,#1d4ed8)}" +
+            ".rs-opt .rs-txt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}" +
+            ".rs-opt .rs-txt b{font-size:13px;font-weight:800}" +
+            ".rs-opt .rs-txt small{font-size:11px;font-weight:500;line-height:1.35;color:var(--muted,#64748b)}" +
+            ".rs-opt .rs-chk{flex:none;width:16px;margin-top:6px;color:var(--accent,#1d4ed8);opacity:0}" +
+            ".rs-opt[aria-selected=true] .rs-chk{opacity:1}" +
+            ".rs-opt[aria-selected=true]{background:var(--accent-soft,#eff6ff)}" +
+            ".rs-slider{display:flex;align-items:center;gap:10px;flex:none;width:min(210px,52%)}" +
+            ".rs-slider input{flex:1;min-width:0;accent-color:var(--accent,#1d4ed8);cursor:pointer}" +
+            ".rs-slider input:disabled{opacity:.4;cursor:not-allowed}" +
+            ".rs-slider b{min-width:38px;text-align:right;font:700 12px/1 'JetBrains Mono',ui-monospace,monospace;color:var(--ink,#0f172a)}";
+
+        document.head.appendChild(s);
+    })();
+
+    /* ------------------------------------------------------------------
+       Helpers
+    ------------------------------------------------------------------ */
+    function inView(e, m) {
+        m = m == null ? 40 : m;
+        var ts = CELL_SIZE * scale;
+        var vw = wallViewport.clientWidth || window.innerWidth;
+        var vh = wallViewport.clientHeight || window.innerHeight;
+        var sx = e.gx * ts + panX, sy = e.gy * ts + panY;
+        return !(sx + ts < -m || sx > vw + m || sy + ts < -m || sy > vh + m);
+    }
+
+    function byCenterDistance(list) {
+        var ts = CELL_SIZE * scale;
+        var cx = (wallViewport.clientWidth / 2 - panX) / ts;
+        var cy = (wallViewport.clientHeight / 2 - panY) / ts;
+        var d = function (e) { return Math.hypot(e.gx + 0.5 - cx, e.gy + 0.5 - cy); };
+        return list.slice().sort(function (a, b) { return d(a) - d(b); });
+    }
+
+    // same unit counting as the built-in replay, so frame estimates match
+    function unitsOf(list) {
+        var n = 0;
+        (list || []).forEach(function (st) {
+            if (!st || st.k === "bg" || st.k === "ly") return;
+            if (st.k === "text") n += Math.max(1, String(st.t || "").length);
+            else if (st.k === "fill") n += 1;
+            else if (st.p && st.p.length) n += st.p.length > 1 ? st.p.length - 1 : 1;
+        });
+        return n;
+    }
+
+    function effectsPaused(on) {
+        if (typeof window.setWallRenderEffectsPaused === "function") window.setWallRenderEffectsPaused(on);
+    }
+
+    /* ------------------------------------------------------------------
+       "One by one" engine
+       Each drawing is animated with window.animateStrokes into its own canvas
+       (shown by the wall painter through activeReplayAnims). When the current
+       drawing passes NEXT_AT of its frames, the next one starts while the
+       first finishes.
+    ------------------------------------------------------------------ */
+    var seq = null;
+
+    function stopSeq() {
+        if (!seq) return;
+        var s = seq;
+        seq = null;
+        cancelAnimationFrame(s.raf);
+        s.active.forEach(function (a) { try { a.h.cancel(); } catch (e) {} });
+        s.all.forEach(function (e) { activeReplayAnims.delete(e.id); });
+        effectsPaused(false);
+        scheduleWallPaint();
+    }
+
+    // sequential=true : one drawing at a time (next starts at NEXT_AT of the current one)
+    // sequential=false: drawings start together, lightly staggered like the original
+    function startSeq(list, sequential, margin, cap) {
+        stopSeq();
+        var vis = byCenterDistance((list || []).filter(function (e) { return inView(e, margin); }));
+        if (cap) vis = vis.slice(0, cap);
+        if (!vis.length) { effectsPaused(false); scheduleWallPaint(); return; }
+
+        effectsPaused(true);
+        var dim = scale < 0.45 ? 160 : 220;
+        var mult = BASE_SPEED * userSpeed;
+        var blank = document.createElement("canvas");
+        blank.width = blank.height = dim;
+        var s = seq = { all: vis, queue: vis.slice(), active: [], raf: 0, t0: performance.now(), launched: 0 };
+        vis.forEach(function (e) { activeReplayAnims.set(e.id, blank); });   // waiting tiles stay blank
+
+        function launch() {
+            var e = s.queue.shift();
+            if (!e) return;
+            s.launched++;
+            var strokes = e.strokes || [];
+            var units = unitsOf(strokes);
+            if (!units) { activeReplayAnims.delete(e.id); scheduleWallPaint(); return launch(); }
+
+            var per = Math.max(1, Math.ceil(units / 95 * mult));
+            var cv = document.createElement("canvas");
+            cv.width = cv.height = dim;
+            var a = { frames: Math.ceil(units / per), ticks: 0, done: false, h: null };
+            activeReplayAnims.set(e.id, cv);
+            a.h = window.animateStrokes(cv.getContext("2d", { willReadFrequently: true }), strokes, dim, mult, function () {
+                a.done = true;
+                activeReplayAnims.delete(e.id);
+                deleteTileBitmapCache(e.id);     // repaint from the final, cached bitmap
+            });
+            s.active.push(a);
+        }
+
+        function loop() {
+            if (seq !== s) return;
+            s.raf = requestAnimationFrame(loop);
+            var now = performance.now();
+            s.active.forEach(function (a) { if (!a.done) a.ticks++; });
+            if (sequential) {
+                var cur = s.active[s.active.length - 1];
+                if (s.queue.length && (!cur || cur.done || cur.ticks >= cur.frames * NEXT_AT)) launch();
+            } else {
+                while (s.queue.length && now - s.t0 >= Math.min(s.launched * 28, 1200) / userSpeed) launch();
+            }
+            s.active = s.active.filter(function (a) { return !a.done; });
+            paintWallViewport();
+            if (!s.active.length && !s.queue.length) {
+                seq = null;
+                effectsPaused(false);
+                scheduleWallPaint();
+            }
+        }
+
+        loop();
+    }
+
+    /* ------------------------------------------------------------------
+       Hooks
+    ------------------------------------------------------------------ */
+    window.startUnifiedWallReplay = function (list) {
+        stopSeq();
+        if (mode === "all")  return startSeq(list, false, 400, 0);    // everything on / near the screen, together
+        if (mode === "view") return startSeq(list, false, 40, 60);    // only what is on screen
+        if (mode === "one")  return startSeq(list, true, 40, 0);      // one after another
+        // none: no animation at all
+        if (typeof window.cancelUnifiedWallReplay === "function") window.cancelUnifiedWallReplay();
+        effectsPaused(false);
+        scheduleWallPaint();
+    };
+
+    var baseCancel = window.cancelUnifiedWallReplay;
+    window.cancelUnifiedWallReplay = function () {
+        stopSeq();
+        if (typeof baseCancel === "function") return baseCancel.apply(this, arguments);
+    };
+
+    /* ------------------------------------------------------------------
+       Mode switching
+    ------------------------------------------------------------------ */
+    function setMode(m, quiet) {
+        if (!MODES[m]) return;
+        mode = m;
+        lsSet(KEY_MODE, m);
+        window.cancelUnifiedWallReplay();
+        syncUI();
+        if (typeof currentView !== "undefined" && currentView === "wall") {
+            if (m === "none") { effectsPaused(false); scheduleWallPaint(); }
+            else renderWall(true);       // replays with the new style so you can see the difference
+        }
+        if (!quiet) { haptic(8); showToast("Rendering: " + MODES[m].label); }
+    }
+    window.setWallRenderMode = setMode;
+
+    /* ------------------------------------------------------------------
+       Custom dropdown (More > Performance)
+    ------------------------------------------------------------------ */
+    var menu = null, menuIdx = 0;
+
+    function speedWord(v) { return v < 0.8 ? "Slow" : v <= 1.2 ? "Normal" : v <= 2 ? "Fast" : "Very fast"; }
+    function syncSpeedUI() {
+        var r = $("rs-speed"), val = $("rs-speed-val"), sub = $("rs-speed-sub");
+        if (r) { r.value = String(userSpeed); r.disabled = mode === "none"; }
+        if (val) val.textContent = userSpeed.toFixed(1) + "x";
+        if (sub) sub.textContent = mode === "none" ? "Off while animation is disabled" : speedWord(userSpeed);
+    }
+
+    function syncUI() {
+        syncSpeedUI();
+        var cur = $("rs-cur"), sub = $("rs-sub");
+        if (cur) cur.textContent = MODES[mode].label;
+        if (sub) sub.textContent = MODES[mode].desc;
+        if (menu) menu.querySelectorAll(".rs-opt").forEach(function (b) {
+            b.setAttribute("aria-selected", b.dataset.m === mode ? "true" : "false");
+        });
+    }
+
+    function closeMenu(refocus) {
+        if (!menu) return;
+        menu.remove();
+        menu = null;
+        var b = $("rs-btn");
+        if (b) { b.setAttribute("aria-expanded", "false"); if (refocus) b.focus(); }
+    }
+
+    function focusOpt(i) {
+        var opts = menu && menu.querySelectorAll(".rs-opt");
+        if (!opts || !opts.length) return;
+        menuIdx = (i + opts.length) % opts.length;
+        opts[menuIdx].focus();
+    }
+
+    function openMenu() {
+        var btn = $("rs-btn");
+        if (!btn || menu) return;
+        menu = document.createElement("div");
+        menu.className = "rs-menu";
+        menu.setAttribute("role", "listbox");
+        menu.setAttribute("aria-label", "Rendering style");
+        ORDER.forEach(function (k) {
+            var o = document.createElement("button");
+            o.type = "button";
+            o.className = "rs-opt";
+            o.dataset.m = k;
+            o.setAttribute("role", "option");
+            o.setAttribute("aria-selected", k === mode ? "true" : "false");
+            o.innerHTML = '<span class="rs-ico">' + ICONS[k] + '</span><span class="rs-txt"><b></b><small></small></span><span class="rs-chk">' + CHECK + '</span>';
+            o.querySelector("b").textContent = MODES[k].label;
+            o.querySelector("small").textContent = MODES[k].desc;
+            o.addEventListener("click", function () { setMode(k); closeMenu(true); });
+            menu.appendChild(o);
+        });
+        document.body.appendChild(menu);
+        btn.setAttribute("aria-expanded", "true");
+
+        var r = btn.getBoundingClientRect();
+        var mw = Math.min(320, window.innerWidth - 16);
+        menu.style.width = mw + "px";
+        var left = Math.max(8, Math.min(r.right - mw, window.innerWidth - mw - 8));
+        var mh = menu.offsetHeight;
+        var below = window.innerHeight - r.bottom - 12;
+        var top = mh <= below ? r.bottom + 6 : Math.max(8, r.top - mh - 6);
+        menu.style.left = left + "px";
+        menu.style.top = top + "px";
+        var room = Math.max(below, r.top - 12);
+        if (mh > room) { menu.style.maxHeight = Math.max(120, room) + "px"; menu.style.overflowY = "auto"; }
+        focusOpt(Math.max(0, ORDER.indexOf(mode)));
+    }
+
+    document.addEventListener("pointerdown", function (e) {
+        if (menu && !e.target.closest(".rs-menu, #rs-btn")) closeMenu(false);
+    });
+    document.addEventListener("scroll", function (e) {
+        if (menu && !(e.target.closest && e.target.closest(".rs-menu"))) closeMenu(false);
+    }, true);
+    window.addEventListener("resize", function () { closeMenu(false); });
+    document.addEventListener("keydown", function (e) {
+        if (!menu) return;
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(true); }
+        else if (e.key === "ArrowDown") { e.preventDefault(); focusOpt(menuIdx + 1); }
+        else if (e.key === "ArrowUp") { e.preventDefault(); focusOpt(menuIdx - 1); }
+        else if (e.key === "Home") { e.preventDefault(); focusOpt(0); }
+        else if (e.key === "End") { e.preventDefault(); focusOpt(ORDER.length - 1); }
+    }, true);
+
+    function mountCard() {
+        if ($("perf-card")) return true;
+        var opt = $("opt-grid");
+        var optCard = opt && opt.closest(".card");
+        if (!optCard || !optCard.parentNode) return false;
+
+        var card = document.createElement("div");
+        card.className = "card";
+        card.id = "perf-card";
+        card.innerHTML =
+            '<div class="card-head">Performance</div>' +
+            '<div class="list-row"><span>Rendering style<small id="rs-sub"></small></span>' +
+            '<button type="button" class="rs-btn" id="rs-btn" aria-haspopup="listbox" aria-expanded="false"><span id="rs-cur"></span>' + CHEVRON + '</button></div>' +
+            '<div class="list-row"><span>Animation speed<small id="rs-speed-sub"></small></span>' +
+            '<div class="rs-slider"><input type="range" id="rs-speed" min="' + SPEED_MIN + '" max="' + SPEED_MAX + '" step="' + SPEED_STEP + '" aria-label="Animation speed"><b id="rs-speed-val"></b></div></div>' +
+            '<label class="list-row"><span>Lag alerts<small>Shows a tip only when the wall is almost lagging</small></span>' +
+            '<span class="switch"><input type="checkbox" id="opt-fps"></span></label>';
+        optCard.parentNode.insertBefore(card, optCard);
+
+        $("rs-btn").addEventListener("click", function () { if (menu) closeMenu(false); else openMenu(); });
+        var sp = $("rs-speed"), spTimer = 0;
+        sp.addEventListener("input", function () {
+            userSpeed = Math.max(SPEED_MIN, Math.min(SPEED_MAX, Number(sp.value) || 1));
+            lsSet(KEY_SPEED, userSpeed);
+            syncSpeedUI();
+        });
+        sp.addEventListener("change", function () {           // preview on the wall once the slider is released
+            haptic(6);
+            clearTimeout(spTimer);
+            spTimer = setTimeout(function () {
+                if (typeof currentView !== "undefined" && currentView === "wall" && mode !== "none") renderWall(true);
+            }, 150);
+        });
+        var fps = $("opt-fps");
+        fps.checked = fpsOn;
+        fps.addEventListener("change", function () { setFps(fps.checked); });
+        syncUI();
+        return true;
+    }
+
+    /* ------------------------------------------------------------------
+       Lag detector (FPS)
+    ------------------------------------------------------------------ */
+    // Toast only (no on-screen chip). Stays silent until the wall is *almost* lagging.
+    var fpsOn = lsGet(KEY_FPS, true) !== false;
+    var NEAR_FPS = 40;           // below this counts as "almost lagging"
+    var LAG_FPS = 24;            // below this counts as lagging
+    var NEAR_WINDOWS = 3;        // 3 x 0.5s of low FPS in a row before alerting
+    var TIP_COOLDOWN = 60000;    // at most one alert per minute
+    var fpsRaf = 0, lastT = 0, winStart = 0, frames = 0, slowWindows = 0, lastTip = 0, graceUntil = 0;
+
+    function tip(fps) {
+        if (typeof currentView === "undefined" || currentView !== "wall") return;
+        if (Date.now() - lastTip < TIP_COOLDOWN) return;
+        var next = mode === "all" ? "Render on view" : mode === "view" ? "Render one by one" : mode === "one" ? "Don\u2019t render" : "";
+        if (!next) return;
+        lastTip = Date.now();
+        showToast((fps < LAG_FPS ? "Wall is lagging" : "Wall is almost lagging") + " (" + fps + " FPS). Try \u201C" + next + "\u201D in More \u203A Performance.");
+    }
+
+    function fpsTick(t) {
+        fpsRaf = requestAnimationFrame(fpsTick);
+        if (lastT) frames++; else winStart = t;
+        lastT = t;
+        if (t - winStart < 500) return;
+
+        var fps = Math.round(frames * 1000 / (t - winStart));
+        frames = 0; winStart = t;
+        if (performance.now() < graceUntil) { slowWindows = 0; return; }   // ignore start-up / tab-resume hiccups
+
+        slowWindows = fps < NEAR_FPS ? slowWindows + 1 : 0;
+        if (slowWindows >= NEAR_WINDOWS) { slowWindows = 0; tip(fps); }
+    }
+
+    function startFps() {
+        if (fpsRaf || document.hidden) return;
+        lastT = 0; frames = 0; slowWindows = 0;
+        graceUntil = performance.now() + 2500;
+        fpsRaf = requestAnimationFrame(fpsTick);
+    }
+    function stopFps() {
+        if (fpsRaf) cancelAnimationFrame(fpsRaf);
+        fpsRaf = 0;
+    }
+    function setFps(on) {
+        fpsOn = !!on;
+        lsSet(KEY_FPS, fpsOn);
+        var cb = $("opt-fps");
+        if (cb) cb.checked = fpsOn;
+        if (fpsOn) startFps(); else stopFps();
+        haptic(6);
+        showToast(fpsOn ? "Lag alerts on" : "Lag alerts off");
+    }
+    window.setLagDetector = setFps;
+
+    document.addEventListener("visibilitychange", function () {
+        if (!fpsOn) return;
+        if (document.hidden) stopFps(); else startFps();
+    });
+
+    /* ------------------------------------------------------------------
+       Boot
+    ------------------------------------------------------------------ */
+    if (!mountCard()) {
+        var tries = 0;
+        var iv = setInterval(function () { if (mountCard() || ++tries > 20) clearInterval(iv); }, 500);
+    }
+    if (fpsOn) startFps();
+
+    // The first wall replay may already have started with the old behavior: re-apply the saved style.
+    if (mode !== "all" && typeof currentView !== "undefined" && currentView === "wall") {
+        window.cancelUnifiedWallReplay();
+        if (mode === "none") { effectsPaused(false); scheduleWallPaint(); }
+        else renderWall(true);
+    }
+})();
+/* __ARTCHER_RENDER_STYLE_V2_END__ */
